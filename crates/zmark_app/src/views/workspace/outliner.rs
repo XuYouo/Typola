@@ -2,9 +2,9 @@
 use super::*;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{
-    Sizable,
     button::{Button, ButtonVariants},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    Sizable,
 };
 use zmark_core::outliner::{Node, Outline};
 
@@ -15,12 +15,11 @@ pub(super) struct OutlinerView {
     editing: bool,
     input_node: Option<String>,
     details_open: bool,
-    search_open: bool,
     zoom: Option<String>,
     input: Option<Entity<InputState>>,
     note: Option<Entity<TextareaState>>,
-    search: Option<Entity<InputState>>,
-    query: String,
+    picker_input: Option<Entity<InputState>>,
+    picker_query: String,
     picker: Option<bool>, // true: mirror, false: link
     undo: Vec<Outline>,
     redo: Vec<Outline>,
@@ -182,6 +181,15 @@ impl WorkspaceView {
         }
     }
     fn outline_select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(node) = self
+            .state
+            .doc()
+            .outline
+            .as_ref()
+            .and_then(|outline| outline.index(&id))
+        {
+            self.find.select_outline_result(node);
+        }
         self.outliner.multiple.clear();
         self.outliner.editing = true;
         self.outliner.selected = Some(id);
@@ -269,11 +277,8 @@ impl WorkspaceView {
                         .find(|&j| outline.nodes[j].depth < outline.nodes[i].depth)
                         .map(|j| outline.nodes[j].id.clone());
                 }
-                self.outliner.query.clear();
-                self.outliner.search_open = false;
-                if let Some(search) = &self.outliner.search {
-                    search.update(cx, |s, cx| s.set_value("", window, cx));
-                }
+                self.close_find(window, cx);
+                self.close_outline_picker(window, cx);
                 let id = outline.insert_after(i);
                 self.outline_commit(outline, false, cx);
                 self.outline_select(id, window, cx);
@@ -326,10 +331,10 @@ impl WorkspaceView {
                 return;
             }
             "link" | "mirror" => {
-                self.outliner.search_open = true;
+                self.close_find(window, cx);
                 self.outliner.picker = Some(action == "mirror");
-                self.outliner.query.clear();
-                if let Some(input) = &self.outliner.search {
+                self.outliner.picker_query.clear();
+                if let Some(input) = &self.outliner.picker_input {
                     input.update(cx, |s, cx| {
                         s.set_value("", window, cx);
                         s.focus(window, cx);
@@ -363,12 +368,36 @@ impl WorkspaceView {
         self.outline_sync_inputs(window, cx);
         cx.notify();
     }
-    pub(super) fn focus_outline_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.outliner.search_open = true;
-        cx.notify();
-        if let Some(input) = &self.outliner.search {
-            input.update(cx, |s, cx| s.focus(window, cx));
+    pub(super) fn jump_outline_find(
+        &mut self,
+        node: usize,
+        row: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(outline) = self.state.doc().outline.as_ref() else {
+            return;
+        };
+        let Some(found) = outline.nodes.get(node) else {
+            return;
+        };
+        self.outliner.selected = Some(found.id.clone());
+        self.outliner.editing = false;
+        self.outliner.multiple.clear();
+        self.outliner.details_open = !outline.nodes[outline.source(node)].note.is_empty();
+        self.outline_sync_inputs(window, cx);
+        if !self
+            .find
+            .input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            window.focus(&self.focus_handle, cx);
         }
+        self.outliner
+            .scroll
+            .scroll_to_item(row, ScrollStrategy::Center);
+        cx.notify();
     }
     fn outline_merge_previous(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut o) = self.state.doc().outline.clone() else {
@@ -473,8 +502,8 @@ impl WorkspaceView {
                 .push_str(&format!(" [[{target}|{label}]]"));
         }
         self.outliner.picker = None;
-        self.outliner.query.clear();
-        if let Some(input) = &self.outliner.search {
+        self.outliner.picker_query.clear();
+        if let Some(input) = &self.outliner.picker_input {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         self.outline_commit(outline, false, cx);
@@ -717,7 +746,7 @@ impl WorkspaceView {
             self.outline_sync_inputs(window, cx);
         }
         match action {
-            "search" => self.focus_outline_search(window, cx),
+            "search" => self.open_find(window, cx),
             "note" => {
                 self.outliner.details_open = !same_node || !self.outliner.details_open;
                 if self.outliner.details_open {
@@ -832,8 +861,7 @@ impl WorkspaceView {
             }
             self.outline_sessions
                 .retain(|key, _| self.state.open_docs.iter().any(|d| &d.key == key));
-            let input =
-                cx.new(|cx| InputState::new(window, cx).placeholder(strings.ui_write_down_an_idea));
+            let input = cx.new(|cx| InputState::new(window, cx));
             cx.subscribe_in(
                 &input,
                 window,
@@ -872,7 +900,7 @@ impl WorkspaceView {
             });
             cx.subscribe_in(&search, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.outliner.query = input.read(cx).value().to_string();
+                    this.outliner.picker_query = input.read(cx).value().to_string();
                     cx.notify();
                 }
             })
@@ -880,9 +908,9 @@ impl WorkspaceView {
             self.outliner.input = Some(input);
             self.outliner.note = Some(note);
             search.update(cx, |s, cx| {
-                s.set_value(self.outliner.query.clone(), window, cx)
+                s.set_value(self.outliner.picker_query.clone(), window, cx)
             });
-            self.outliner.search = Some(search);
+            self.outliner.picker_input = Some(search);
             self.outline_sync_inputs(window, cx);
             self.outliner.revision = self.state.editor.revision;
         }
@@ -917,11 +945,13 @@ impl WorkspaceView {
             .as_deref()
             .and_then(|id| outline.index(id));
         let picker = self.outliner.picker.is_some();
-        let searching = !self.outliner.query.is_empty();
-        let visible = if picker || searching {
+        let searching = !self.find.query().trim().is_empty();
+        let visible = if picker {
             (0..outline.nodes.len())
-                .filter(|&i| outline.matches(i, &self.outliner.query))
+                .filter(|&i| outline.matches(i, &self.outliner.picker_query))
                 .collect::<Vec<_>>()
+        } else if searching {
+            self.find.outline_results().to_vec()
         } else {
             outline.visible_indices(self.outliner.zoom.as_deref())
         };
@@ -1057,10 +1087,10 @@ impl WorkspaceView {
             .flex()
             .flex_col()
             .child(header);
-        if self.outliner.search_open || picker {
+        if picker {
             content = content.child(
                 div()
-                    .id("outline_search_row")
+                    .id("outline_picker_search_row")
                     .w_full()
                     .mb_3()
                     .px_2()
@@ -1074,7 +1104,7 @@ impl WorkspaceView {
                             .flex_1()
                             .min_w_0()
                             .child(crate::views::drawer::render_input(
-                                self.outliner.search.as_ref().unwrap(),
+                                self.outliner.picker_input.as_ref().unwrap(),
                                 false,
                             )),
                     )
@@ -1086,7 +1116,7 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
-                            .id("outline_close_search")
+                            .id("outline_close_picker")
                             .size(px(24.))
                             .cursor_pointer()
                             .text_color(theme.text_muted)
@@ -1102,7 +1132,7 @@ impl WorkspaceView {
                                     .text_color(theme.text_muted),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_outline_search(window, cx)
+                                this.close_outline_picker(window, cx)
                             })),
                     ),
             );
@@ -1182,9 +1212,15 @@ impl WorkspaceView {
             {
                 let n = &model.nodes[model.source(i)];
                 details = details.child(
-                    Textarea::new(self.outliner.note.as_ref().unwrap())
-                        .h(px(80.))
-                        .appearance(false),
+                    self.with_markdown_caret(
+                        self.outliner.note.as_ref().unwrap(),
+                        Textarea::new(self.outliner.note.as_ref().unwrap())
+                            .h(px(80.))
+                            .appearance(false)
+                            .text_size(px(font_size))
+                            .line_height(px(font_size * line_height)),
+                        model.nodes.len() + i,
+                    ),
                 );
                 let mut links = div().flex().flex_wrap().gap_2();
                 let mut targets = model
@@ -1236,6 +1272,8 @@ impl WorkspaceView {
             .pb_4()
             .bg(self.canvas_background())
             .text_color(theme.text_primary)
+            .text_size(px(font_size))
+            .line_height(px(font_size * line_height))
             .font_family(crate::platform::ui_font())
             .capture_key_down(cx.listener(Self::outline_key_down))
             .child(content)
@@ -1295,6 +1333,13 @@ impl WorkspaceView {
             .gap_1()
             .rounded_md()
             .when(multiple && !picker, |s| s.bg(theme.control_selection_bg()))
+            .when(
+                !picker && searching && self.find.outline_current() == Some(i),
+                |s| {
+                    s.debug_selector(|| "outline_find_current".into())
+                        .bg(theme.control_selection_bg())
+                },
+            )
             .on_drop(cx.listener(move |this, drag: &DraggedNode, window, cx| {
                 if this.state.active.as_ref() != Some(&drag.document) {
                     return;
@@ -1446,20 +1491,31 @@ impl WorkspaceView {
                 .w_full()
                 .flex_1()
                 .min_w_0()
-                .child(Styled::h(
-                    gpui_component::input::Input::new(self.outliner.input.as_ref().unwrap())
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .w_full()
-                        .min_w_0()
-                        .px_0()
-                        .py_0()
-                        .text_size(px(font_size))
-                        .line_height(px(row_height - 8.))
-                        .font_family(crate::platform::ui_font()),
-                    px(row_height - 4.),
-                ))
+                .child(
+                    self.with_markdown_caret(
+                        self.outliner.input.as_ref().unwrap(),
+                        Styled::h(
+                            gpui_component::input::Input::new(
+                                self.outliner.input.as_ref().unwrap(),
+                            )
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .w_full()
+                            .min_w_0()
+                            .px_0()
+                            .py_0()
+                            .text_size(px(font_size))
+                            .line_height(px(font_size
+                                * zmark_core::config::Preferences::sanitize_line_height(
+                                    self.state.preferences.line_height,
+                                )))
+                            .font_family(crate::platform::ui_font()),
+                            px(row_height - 4.),
+                        ),
+                        i,
+                    ),
+                )
                 .into_any_element()
         } else {
             div()
@@ -1499,12 +1555,7 @@ impl WorkspaceView {
                         this.outline_select(edit_id.clone(), window, cx);
                     }
                 }))
-                .child(outline_text(
-                    &value.text,
-                    None,
-                    &theme,
-                    strings.ui_enter_content,
-                ))
+                .child(outline_text(&value.text, None, &theme))
                 .into_any_element()
         });
         if !value.note.is_empty() || !model.backlinks(&n.id).is_empty() || value.text.contains("[[")
@@ -1535,12 +1586,11 @@ impl WorkspaceView {
         .into_any_element()
     }
 
-    fn close_outline_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_outline_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.outliner.editing = false;
         self.outliner.picker = None;
-        self.outliner.search_open = false;
-        self.outliner.query.clear();
-        if let Some(input) = &self.outliner.search {
+        self.outliner.picker_query.clear();
+        if let Some(input) = &self.outliner.picker_input {
             input.update(cx, |s, cx| s.set_value("", window, cx));
         }
         window.focus(&self.focus_handle, cx);
@@ -1575,18 +1625,18 @@ impl WorkspaceView {
         let selected = outline.index(&id).unwrap();
         // Outdenting a child of the focused root can move it outside that subtree.
         // Reveal the full outline so the edited node and its input stay mounted.
-        if self.outliner.query.is_empty()
+        if self.find.query().trim().is_empty()
             && !outline
                 .visible_indices(self.outliner.zoom.as_deref())
                 .contains(&selected)
         {
             self.outliner.zoom = None;
         }
-        let visible = if self.outliner.query.is_empty() {
+        let visible = if self.find.query().trim().is_empty() {
             outline.visible_indices(self.outliner.zoom.as_deref())
         } else {
             (0..outline.nodes.len())
-                .filter(|&i| outline.matches(i, &self.outliner.query))
+                .filter(|&i| outline.matches(i, self.find.query()))
                 .collect()
         };
         let row = visible.iter().position(|&i| i == selected);
@@ -1689,7 +1739,7 @@ impl WorkspaceView {
             self.outliner.editing = false;
             self.outliner.details_open = false;
             self.outliner.multiple.clear();
-            self.close_outline_search(window, cx);
+            self.close_outline_picker(window, cx);
         } else {
             return;
         }
@@ -1738,12 +1788,7 @@ pub(super) fn trash_file_pair(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn outline_text(
-    text: &str,
-    done: Option<bool>,
-    theme: &crate::theme::ThemeColors,
-    placeholder: &str,
-) -> StyledText {
+fn outline_text(text: &str, done: Option<bool>, theme: &crate::theme::ThemeColors) -> StyledText {
     let mut source = text.to_owned();
     // Wiki-link labels remain readable in the canvas; editing exposes their identity.
     while let Some(start) = source.find("[[") {
@@ -1784,7 +1829,7 @@ fn outline_text(
         }
     }
     if display.is_empty() {
-        display.push_str(if text.is_empty() { placeholder } else { text });
+        display.push_str(text);
     }
     StyledText::new(display).with_highlights(highlights)
 }

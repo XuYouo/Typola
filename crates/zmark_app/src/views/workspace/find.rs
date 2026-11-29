@@ -9,7 +9,8 @@ pub(super) struct FindState {
     query: String,
     revision: Option<usize>,
     matches: Arc<FindMatches>,
-    scroll: UniformListScrollHandle,
+    outline_matches: Vec<usize>,
+    generation: u64,
     current: usize,
 }
 
@@ -100,12 +101,38 @@ impl FindState {
         self.revision = None;
         self.current = 0;
         self.matches = Arc::default();
+        self.outline_matches.clear();
+    }
+
+    pub(super) fn query(&self) -> &str {
+        if self.open {
+            &self.query
+        } else {
+            ""
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.matches.count + self.outline_matches.len()
+    }
+
+    pub(super) fn outline_results(&self) -> &[usize] {
+        &self.outline_matches
+    }
+
+    pub(super) fn outline_current(&self) -> Option<usize> {
+        self.outline_matches.get(self.current).copied()
+    }
+
+    pub(super) fn select_outline_result(&mut self, node: usize) {
+        if let Some(index) = self.outline_matches.iter().position(|&found| found == node) {
+            self.current = index;
+        }
     }
 }
 
 impl WorkspaceView {
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.doc().outline.is_some() {self.focus_outline_search(window,cx);return;}
         if self.sidebar_busy
             || self.lightbox.is_open
             || self.is_renaming
@@ -116,6 +143,9 @@ impl WorkspaceView {
             return;
         }
         self.cancel_source_composition();
+        if self.state.doc().outline.is_some() {
+            self.close_outline_picker(window, cx);
+        }
         if self.find.input.is_none() {
             let placeholder = self.state.strings.find_in_file;
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -136,6 +166,9 @@ impl WorkspaceView {
             .detach();
             self.find.input = Some(input);
         }
+        if !self.find.open {
+            self.find.generation = self.find.generation.wrapping_add(1);
+        }
         self.find.open = true;
         self.refresh_find();
         let input = self.find.input.clone().unwrap();
@@ -153,18 +186,23 @@ impl WorkspaceView {
         {
             return;
         }
-        self.find.matches = if self.find.query.is_empty() {
-            Arc::default()
-        } else {
-            Arc::new(FindMatches::new(
-                self.state.editor.to_text(),
-                &self.find.query,
-            ))
-        };
-        self.find.current = self
-            .find
-            .current
-            .min(self.find.matches.count.saturating_sub(1));
+        self.find.outline_matches.clear();
+        self.find.matches = Arc::default();
+        if !self.find.query.is_empty() {
+            if let Some(outline) = &self.state.doc().outline {
+                self.find.outline_matches = (0..outline.nodes.len())
+                    .filter(|&i| {
+                        !self.find.query.trim().is_empty() && outline.matches(i, &self.find.query)
+                    })
+                    .collect();
+            } else {
+                self.find.matches = Arc::new(FindMatches::new(
+                    self.state.editor.to_text(),
+                    &self.find.query,
+                ));
+            }
+        }
+        self.find.current = self.find.current.min(self.find.count().saturating_sub(1));
         self.find.revision = Some(self.state.editor.revision);
     }
 
@@ -194,7 +232,7 @@ impl WorkspaceView {
             return;
         }
         self.refresh_find();
-        let count = self.find.matches.count;
+        let count = self.find.count();
         if count == 0 {
             return;
         }
@@ -207,6 +245,14 @@ impl WorkspaceView {
     }
 
     fn jump_find(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.doc().outline.is_some() {
+            if let Some(&node) = self.find.outline_matches.get(index) {
+                self.find.current = index;
+                self.jump_outline_find(node, index, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         let Some(found) = self.find.matches.get(index) else {
             cx.notify();
             return;
@@ -217,9 +263,6 @@ impl WorkspaceView {
             self.set_view_mode(ViewMode::Split, cx);
         }
         self.find.current = index;
-        self.find
-            .scroll
-            .scroll_to_item(index, ScrollStrategy::Center);
         self.preview_focused = false;
         self.state
             .editor
@@ -230,7 +273,8 @@ impl WorkspaceView {
             cx.notify();
             return;
         }
-        let (line, col) = self.state.editor.position_for_offset(range.start);
+        let (_, col) = self.state.editor.position_for_offset(range.start);
+        let line = found.line;
         let visual = self.compute_visual_lines(window);
         let row = visual
             .iter()
@@ -246,64 +290,83 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(super) fn render_find(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn toggle_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find.open {
+            self.close_find(window, cx);
+        } else {
+            self.open_find(window, cx);
+        }
+    }
+
+    pub(super) fn render_find(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = &self.state.theme;
         let strings = self.state.strings;
-        let count = self.find.matches.count;
-        let text_start = if self.state.view_mode == ViewMode::Preview {
-            calculate_title_header_padding(
-                cfg!(target_os = "macos"),
-                window.is_fullscreen(),
-                self.state.drawer_open,
-                self.state.view_mode,
-                f32::from(window.viewport_size().width),
-                self.state.preferences.max_column_width,
-                self.editor_text_start_offset(window),
-                self.state.preferences.drawer_width,
-            ) + 8.0
-        } else {
-            self.editor_text_start_offset(window)
-        };
-        let gutter = (text_start - 16.0).max(0.0);
-        let mut panel = div()
+        let count = self.find.count();
+        let has_query = !self.find.query.is_empty();
+        let focused = self
+            .find
+            .input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let mut bar = div()
+            .id("file_find_bar")
+            .debug_selector(|| "file_find_bar".into())
             .key_context("FileFind")
+            .w(px(width))
+            .min_w_0()
+            .h(px(28.))
+            .pl(px(12.))
+            .pr(px(4.))
             .flex()
-            .flex_col()
-            .px_4()
-            .py_2()
-            .gap_1()
-            .bg(theme.surface)
-            .border_b_1()
-            .border_color(theme.text_muted.opacity(0.2));
-        let mut bar = div().pl(px(gutter)).flex().items_center().gap_2();
+            .items_center()
+            .gap(px(2.))
+            .rounded_full()
+            // The wallpaper already supplies blur and tint behind the header.
+            .bg(if self.wallpaper_enabled() {
+                theme.surface.opacity(0.16)
+            } else {
+                theme.hover_bg()
+            })
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .when(focused, |el| {
+                el.border_color(theme.text_primary.opacity(0.08))
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if let Some(input) = &self.find.input {
             bar = bar.child(
                 div()
                     .flex_1()
-                    .min_w(px(0.))
+                    .min_w_0()
                     .child(crate::views::drawer::render_input(input, false)),
             );
         }
-        bar = bar.child(
-            div()
-                .text_size(px(11.))
-                .text_color(theme.text_muted)
-                .child(format!(
-                    "{} / {}",
-                    if count == 0 { 0 } else { self.find.current + 1 },
-                    count
-                )),
-        );
+        if has_query {
+            let position = if count == 0 { 0 } else { self.find.current + 1 };
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .mx(px(3.))
+                    .text_size(px(11.))
+                    .text_color(theme.text_muted)
+                    .child(format!("{position} / {count}")),
+            );
+        }
         for (id, icon, label, action) in [
             (
                 "find_previous",
-                "icons/arrow-up.svg",
+                "icons/chevron-up.svg",
                 format!("{} · ↑ / Shift+Enter", strings.find_previous),
                 0,
             ),
             (
                 "find_next",
-                "icons/arrow-down.svg",
+                "icons/chevron-down.svg",
                 format!("{} · ↓ / Enter", strings.find_next),
                 1,
             ),
@@ -314,15 +377,24 @@ impl WorkspaceView {
                 2,
             ),
         ] {
+            if !has_query && action != 2 {
+                continue;
+            }
+            let enabled = action == 2 || count > 0;
             bar = bar.child(
                 div()
                     .id(id)
-                    .size(px(26.))
+                    .debug_selector(move || id.into())
+                    .size(px(20.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
-                    .cursor_pointer()
+                    .rounded_full()
+                    .when(enabled, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme.text_primary.opacity(0.08)))
+                    })
                     .tooltip(move |_, cx| {
                         cx.new(|_| TooltipView {
                             text: label.to_owned(),
@@ -335,68 +407,31 @@ impl WorkspaceView {
                             cx.stop_propagation();
                             if action == 2 {
                                 this.close_find(window, cx);
-                            } else {
+                            } else if enabled {
                                 this.step_find(action == 0, window, cx);
                             }
                         }),
                     )
-                    .child(svg().path(icon).size(px(14.)).text_color(theme.text_muted)),
+                    .child(
+                        svg()
+                            .path(icon)
+                            .size(px(13.))
+                            .text_color(theme.text_muted.opacity(if enabled { 1. } else { 0.4 })),
+                    ),
             );
         }
-        panel = panel.child(bar);
-        let lines = self.state.editor.lines.clone();
-        let matches = self.find.matches.clone();
-        let current = self.find.current;
-        let selected = theme.control_selection_bg();
-        let foreground = theme.selection_text();
-        let view = cx.entity().clone();
-        if count > 0 {
-            panel = panel.child(
-                uniform_list("find_results", count, move |range, _, _| {
-                    range
-                        .map(|index| {
-                            let line = matches
-                                .get(index)
-                                .expect("result index is within count")
-                                .line;
-                            let snippet: String = lines[line].trim().chars().take(240).collect();
-                            let view = view.clone();
-                            div()
-                                .id(("find_result", index))
-                                .debug_selector(move || format!("find_result_{index}"))
-                                .h(px(28.))
-                                .pr_0()
-                                .py_1()
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .cursor_pointer()
-                                .text_color(foreground)
-                                .when(index == current, |el| el.bg(selected))
-                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    view.update(cx, |this, cx| this.jump_find(index, window, cx));
-                                })
-                                .child(
-                                    div()
-                                        .w(px(gutter))
-                                        .flex_shrink_0()
-                                        .pr_2()
-                                        .text_right()
-                                        .text_color(foreground.opacity(0.65))
-                                        .child((line + 1).to_string()),
-                                )
-                                .child(div().min_w(px(0.)).flex_1().truncate().child(snippet))
-                        })
-                        .collect()
-                })
-                .h(px(28. * count.min(5) as f32))
-                .w_full()
-                .track_scroll(&self.find.scroll),
-            );
-        }
-        panel.into_any_element()
+        crate::views::motion::animated(
+            div()
+                .w(px(width))
+                .h(px(28.))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(bar),
+            self.state.preferences.reduce_motion,
+            format!("file_find_expand_{}", self.find.generation),
+            180,
+            move |el, progress| el.w(px(width * progress)).opacity(progress),
+        )
     }
 }
 

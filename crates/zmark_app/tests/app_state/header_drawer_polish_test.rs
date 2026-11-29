@@ -233,16 +233,16 @@ fn test_fullscreen_padding_adaptive_calculation() {
     );
 
     // 2. Canvas Header (contextual based on drawer open/collapsed state):
-    // When drawer is open on macOS, canvas header receives standard 8px padding
+    // With the drawer open, 4px header padding plus 8px title inset gives 12px.
     assert_eq!(
         adaptive_header_padding(true, false, true),
-        8.0,
-        "When drawer is open on macOS, canvas header needs only standard 8px padding"
+        4.0,
+        "Open drawer uses a 12px title margin including its inner inset"
     );
     assert_eq!(
         adaptive_header_padding(true, true, true),
-        8.0,
-        "When drawer is open in fullscreen on macOS, canvas header needs only standard 8px padding"
+        4.0,
+        "Fullscreen keeps the same title margin beside the drawer"
     );
     // When drawer is collapsed on macOS, canvas header absorbs the traffic light safe padding
     assert_eq!(
@@ -256,9 +256,9 @@ fn test_fullscreen_padding_adaptive_calculation() {
         "When drawer is collapsed in fullscreen on macOS, canvas header needs 12px padding"
     );
 
-    // On non-macOS (Windows / Linux), drawer open or collapsed always yields 8px for canvas header
+    // Non-macOS uses 8px at the window edge and 4px beside the drawer.
     assert_eq!(adaptive_header_padding(false, false, false), 8.0);
     assert_eq!(adaptive_header_padding(false, true, false), 8.0);
-    assert_eq!(adaptive_header_padding(false, false, true), 8.0);
-    assert_eq!(adaptive_header_padding(false, true, true), 8.0);
+    assert_eq!(adaptive_header_padding(false, false, true), 4.0);
+    assert_eq!(adaptive_header_padding(false, true, true), 4.0);
 }

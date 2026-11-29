@@ -59,6 +59,7 @@ struct CaretPresentation {
     identity: (usize, usize, usize),
     reduced: bool,
     color: Hsla,
+    focus: Option<FocusHandle>,
 }
 
 struct LiveCaretView {
@@ -75,7 +76,12 @@ impl Render for LiveCaretView {
             move |_, _, window, _| {
                 let state = presentation.lock().unwrap().clone();
                 if let (Some(target), Some(viewport)) = (state.target, state.viewport) {
-                    if window.is_window_active() {
+                    if window.is_window_active()
+                        && state
+                            .focus
+                            .as_ref()
+                            .is_none_or(|focus| focus.is_focused(window))
+                    {
                         window.with_content_mask(
                             Some(ContentMask { bounds: viewport }),
                             |window| {
@@ -675,6 +681,125 @@ fn layout_line(
 }
 
 impl WorkspaceView {
+    /// Keep component editing/IME behavior while drawing its caret in the same
+    /// uncached animation layer as Markdown. The trailing canvas runs after the
+    /// input's layout, so transparent ink is not resolved back to a theme color.
+    pub(super) fn with_markdown_caret<M: gpui_base::input::InputModeKind>(
+        &self,
+        input: &Entity<gpui_base::input::InputBaseState<M>>,
+        element: impl IntoElement,
+        identity: usize,
+    ) -> impl IntoElement {
+        let mut input_identity = std::collections::hash_map::DefaultHasher::new();
+        (input.entity_id(), identity).hash(&mut input_identity);
+        let identity = input_identity.finish() as usize;
+        let input = input.clone();
+        let styled_input = input.clone();
+        let presentation = self.live_editor.presentation.clone();
+        let revision = self.state.editor.revision;
+        let reduced = self.state.preferences.reduce_motion;
+        let color = self.state.theme.text_primary;
+        div().relative().w_full().min_w_0().child(element).child(
+            canvas(
+                move |_, window, cx| {
+                    use gpui_component::ActiveTheme;
+                    let theme = cx.theme();
+                    let style = gpui_base::input::InputEditorStyle {
+                        foreground: theme.foreground,
+                        muted_foreground: theme.muted_foreground,
+                        background: theme
+                            .highlight_theme
+                            .style
+                            .editor_background
+                            .unwrap_or_else(|| theme.input_background()),
+                        border: theme.border,
+                        selection: theme.selection,
+                        caret: transparent_black(),
+                        ..Default::default()
+                    };
+                    styled_input.update(cx, |input, _| input.set_editor_style(style));
+                    window.text_style()
+                },
+                move |bounds, text_style, window, cx| {
+                    let input = input.read(cx);
+                    let focus = input.focus_handle(cx);
+                    if !focus.is_focused(window) {
+                        return;
+                    }
+                    let mut visual = presentation.lock().unwrap();
+                    visual.target = None;
+                    visual.focus = Some(focus);
+                    visual.identity = (identity, input.cursor(), revision);
+                    visual.reduced = reduced;
+                    visual.color = color;
+                    if !input.selected_range().is_empty() {
+                        return;
+                    }
+                    let Some(geometry) = input.prepaint_caret_geometry() else {
+                        return;
+                    };
+                    let native = geometry.cursor_bounds();
+                    let line_height = f32::from(geometry.line_height());
+                    use gpui_base::input::{DisplayPoint, RopeExt};
+                    // Use the rendered row, including soft wraps and affinity at
+                    // a wrap boundary, to match Markdown's visible-ink centering.
+                    let row_top =
+                        native.top() - (geometry.line_height() - native.size.height) * 0.5;
+                    let row_index = (f32::from(row_top - geometry.input_bounds().top())
+                        / line_height)
+                        .round()
+                        .max(0.) as usize;
+                    let map = input.display_map();
+                    let text = input.text();
+                    let start = map.display_pos_to_buffer_pos(DisplayPoint::new(row_index, 0));
+                    let start = text.line_start_offset(start.line) + start.col;
+                    let end = if row_index + 1 < map.display_row_count() {
+                        let end =
+                            map.display_pos_to_buffer_pos(DisplayPoint::new(row_index + 1, 0));
+                        text.line_start_offset(end.line) + end.col
+                    } else {
+                        text.len()
+                    };
+                    let row = text.slice(start..end).to_string();
+                    let row = row.trim_end_matches(['\r', '\n']);
+                    let shaped = window.text_system().shape_line(
+                        row.to_owned().into(),
+                        text_style.font_size.to_pixels(window.rem_size()),
+                        &[text_style.to_run(row.len())],
+                        None,
+                    );
+                    let height = line_height * 0.9;
+                    let center = ink_center_y(&shaped, line_height, window);
+                    let target = Bounds::new(
+                        point(
+                            native.left(),
+                            native.top() + geometry.scroll_offset().y
+                                - (geometry.line_height() - native.size.height) * 0.5
+                                + px(center - height * 0.5),
+                        ),
+                        size(px(2.), px(height)),
+                    );
+                    // A single-line input's text box is exactly one line high.
+                    // Let the ink-centered caret use the surrounding row padding,
+                    // while still hiding rows clipped by the textarea's scroll.
+                    let viewport = bounds.intersect(&window.content_mask().bounds);
+                    let visible_top = row_top + geometry.scroll_offset().y;
+                    visual.viewport = Some(viewport);
+                    if visible_top >= geometry.input_bounds().top()
+                        && visible_top + geometry.line_height() <= geometry.input_bounds().bottom()
+                        && target.top() >= viewport.top()
+                        && target.bottom() <= viewport.bottom()
+                    {
+                        visual.target = Some(target);
+                    }
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
+    }
+
     /// Keep decorative caret frames outside the cached document/workspace subtree.
     pub fn cached_with_caret(workspace: Entity<Self>, cx: &mut App) -> AnyView {
         let presentation = workspace.read(cx).live_editor.presentation.clone();
@@ -1028,17 +1153,9 @@ impl WorkspaceView {
         let line_height = zmark_core::config::Preferences::sanitize_line_height(
             self.state.preferences.line_height,
         );
-        let pane_width = self.editor_content_bounds.map_or_else(
-            || {
-                f32::from(window.viewport_size().width)
-                    - if self.state.drawer_open {
-                        self.state.preferences.drawer_width
-                    } else {
-                        0.
-                    }
-            },
-            |b| f32::from(b.size.width),
-        );
+        // Use this frame's sidebar geometry. Bounds from the previous prepaint
+        // lag behind a resize and make the text/caret catch up after it stops.
+        let pane_width = f32::from(window.viewport_size().width) - self.visible_drawer_width();
         let width = (pane_width - 80.)
             .min(self.state.preferences.max_column_width)
             .max(80.);
@@ -1608,6 +1725,7 @@ impl WorkspaceView {
                         visual.identity = identity;
                         visual.reduced = reduce_motion;
                         visual.color = theme.text_primary;
+                        visual.focus = Some(focus.clone());
                         if accepts
                             && window.is_window_active()
                             && selection.iter().all(Range::is_empty)

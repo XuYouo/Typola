@@ -49,13 +49,13 @@ pub struct DrawerSearchParams {
     pub rename_input: Option<Entity<SearchInput>>,
     pub on_select_directory: Option<Arc<dyn Fn(&PathBuf, bool, &mut Window, &mut App)>>,
     pub on_cancel_rename: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
-    pub collapse_shortcut_hint: Option<String>,
     pub switch_tab_shortcut_hint: Option<String>,
     pub new_draft_shortcut_hint: Option<String>,
 }
 
 pub fn render_drawer_with_search(
     is_fullscreen: bool,
+    drawer_width: f32,
     active_tab: DrawerTab,
     workspace_roots: &[WorkspaceRoot],
     loose_docs: &[DocKey],
@@ -78,12 +78,10 @@ pub fn render_drawer_with_search(
     on_new_draft: Arc<dyn Fn(&mut Window, &mut App)>,
     on_select_heading: Arc<dyn Fn(usize, &mut Window, &mut App)>,
     on_open_folder: Arc<dyn Fn(&mut Window, &mut App)>,
-    on_toggle_drawer: Arc<dyn Fn(&mut Window, &mut App)>,
 ) -> impl IntoElement {
     let t1 = on_select_tab.clone();
     let t2 = on_select_tab.clone();
     let t_folder = on_open_folder.clone();
-    let t_toggle = on_toggle_drawer.clone();
     let new_file = search.on_new_file.clone();
     let new_outline = search.on_new_outline.clone();
     let new_directory = search.selected_directory.clone().filter(|p| p.is_dir())
@@ -91,7 +89,13 @@ pub fn render_drawer_with_search(
         .or_else(|| workspace_roots.iter().find(|r| !r.is_missing).map(|r| r.path.clone()));
 
     let is_macos = cfg!(target_os = "macos");
-    let drawer_header_pl = px(crate::views::workspace::adaptive_header_padding(is_macos, is_fullscreen, false));
+    let drawer_header_pl = crate::views::workspace::adaptive_header_padding(is_macos, is_fullscreen, false);
+    // Both the drawer frame and its content own a 1px right border. Reserve
+    // the trailing gutter and the fixed 28px workspace toggle before sizing
+    // the other three controls around the traffic lights.
+    let header_room = (drawer_width - 2.0 - drawer_header_pl - 8.0).max(0.0);
+    let header_gap = ((header_room - 4.0 * 28.0) / 3.0).clamp(2.0, 6.0);
+    let header_button = ((header_room - 28.0 - 3.0 * header_gap) / 3.0).clamp(0.0, 28.0);
 
     let is_searching = !search.search_query.is_empty();
 
@@ -248,82 +252,71 @@ pub fn render_drawer_with_search(
         .child(
             div()
                 .h(px(38.))
-                .pl(drawer_header_pl)
+                .flex_shrink_0()
+                .pl(px(drawer_header_pl))
                 .pr_2()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_1()
-                .child(render_icon_btn(
-                    "drawer_collapse_btn",
-                    &match &search.collapse_shortcut_hint {
-                        Some(hint) => format!("{} ({hint})", strings.collapse_sidebar),
-                        None => strings.collapse_sidebar.to_string(),
-                    },
-                    "icons/panel-left.svg",
-                    false,
-                    theme,
-                    move |_, window, cx| t_toggle(window, cx),
-                ))
-                .child(div().relative().flex().items_center().gap_1()
-                .child(crate::views::slide_thumb::SlideThumb::new(
-                    "drawer_tab_thumb",
-                    usize::from(active_tab == DrawerTab::Outline),
-                    crate::views::slide_thumb::SlotLayout::Row { width: 28.0 },
-                    div().size_full().rounded(px(6.)).bg(theme.control_selection_bg()),
-                ).gap(4.0))
-                .child(render_icon_btn(
-                    "drawer_tab_files",
-                    &match &search.switch_tab_shortcut_hint {
-                        Some(hint) => format!("{} ({hint})", strings.tab_files),
-                        None => strings.tab_files.to_string(),
-                    },
-                    "icons/folder.svg",
-                    active_tab == DrawerTab::Files,
-                    theme,
-                    move |_, window, cx| t1(DrawerTab::Files, window, cx),
-                ))
-                .child(render_icon_btn(
-                    "drawer_tab_outline",
-                    &match &search.switch_tab_shortcut_hint {
-                        Some(hint) => format!("{} ({hint})", strings.tab_outline),
-                        None => strings.tab_outline.to_string(),
-                    },
-                    "icons/list.svg",
-                    active_tab == DrawerTab::Outline,
-                    theme,
-                    move |_, window, cx| t2(DrawerTab::Outline, window, cx),
-                )))
-                .child(Button::new("drawer_add_btn")
-                    .icon(IconName::Plus).ghost().small().size(px(28.))
-                    .text_color(theme.text_muted)
-                    .tooltip(strings.new_or_open)
-                    .dropdown_menu(move |mut menu, _, _| {
-                        let new_file = new_file.clone();
-                        let on_new_draft = on_new_draft.clone();
-                        let directory = new_directory.clone();
-                        menu = menu.item(PopupMenuItem::new(strings.new_markdown_note).on_click(move |_, window, cx| {
-                            if let (Some(callback), Some(dir)) = (&new_file, &directory) {
-                                callback(dir, window, cx);
-                            } else {
-                                on_new_draft(window, cx);
-                            }
-                        }));
-                        if let Some(callback) = &new_outline {
-                            let callback = callback.clone();
-                            let directory = new_directory.clone();
-                            menu = menu.item(PopupMenuItem::new(strings.new_outline_note).on_click(move |_, window, cx| {
-                                callback(directory.as_ref(), window, cx);
-                            }));
-                        }
-                        let open = t_folder.clone();
-                        menu.separator().item(PopupMenuItem::new(strings.open_file_or_folder)
-                            .on_click(move |_, window, cx| open(window, cx)))
-                    }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(header_gap))
+                        // The workspace paints the toggle above both panes.
+                        .child(div().size(px(28.)).flex_shrink_0())
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(header_gap))
+                                .child(
+                                    crate::views::slide_thumb::SlideThumb::new(
+                                        "drawer_tab_thumb",
+                                        usize::from(active_tab == DrawerTab::Outline),
+                                        crate::views::slide_thumb::SlotLayout::Row {
+                                            width: header_button,
+                                        },
+                                        div()
+                                            .size_full()
+                                            .rounded(px(6.))
+                                            .bg(theme.control_selection_bg()),
+                                    )
+                                    .gap(header_gap),
+                                )
+                                .child(render_icon_btn(
+                                    "drawer_tab_files",
+                                    &match &search.switch_tab_shortcut_hint {
+                                        Some(hint) => format!("{} ({hint})", strings.tab_files),
+                                        None => strings.tab_files.to_string(),
+                                    },
+                                    "icons/folder.svg",
+                                    active_tab == DrawerTab::Files,
+                                    theme,
+                                    header_button,
+                                    move |_, window, cx| t1(DrawerTab::Files, window, cx),
+                                ))
+                                .child(render_icon_btn(
+                                    "drawer_tab_outline",
+                                    &match &search.switch_tab_shortcut_hint {
+                                        Some(hint) => format!("{} ({hint})", strings.tab_outline),
+                                        None => strings.tab_outline.to_string(),
+                                    },
+                                    "icons/list.svg",
+                                    active_tab == DrawerTab::Outline,
+                                    theme,
+                                    header_button,
+                                    move |_, window, cx| t2(DrawerTab::Outline, window, cx),
+                                )),
+                        ),
+                )
                 .child(
                     div()
                         .id("drawer_header_drag_area")
                         .flex_1()
+                        .min_w(px(header_gap))
                         .h_full()
                         .occlude()
                         .window_control_area(WindowControlArea::Drag)
@@ -331,6 +324,48 @@ pub fn render_drawer_with_search(
                             el.on_mouse_down(MouseButton::Left, |_e, window, _| {
                                 window.start_window_move();
                             })
+                        }),
+                )
+                .child(
+                    Button::new("drawer_add_btn")
+                        .icon(IconName::Plus)
+                        .ghost()
+                        .small()
+                        .size(px(header_button))
+                        .flex_shrink_0()
+                        .text_color(theme.text_muted)
+                        .tooltip(strings.new_or_open)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let new_file = new_file.clone();
+                            let on_new_draft = on_new_draft.clone();
+                            let directory = new_directory.clone();
+                            menu =
+                                menu.item(PopupMenuItem::new(strings.new_markdown_note).on_click(
+                                    move |_, window, cx| {
+                                        if let (Some(callback), Some(dir)) = (&new_file, &directory)
+                                        {
+                                            callback(dir, window, cx);
+                                        } else {
+                                            on_new_draft(window, cx);
+                                        }
+                                    },
+                                ));
+                            if let Some(callback) = &new_outline {
+                                let callback = callback.clone();
+                                let directory = new_directory.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(strings.new_outline_note).on_click(
+                                        move |_, window, cx| {
+                                            callback(directory.as_ref(), window, cx);
+                                        },
+                                    ),
+                                );
+                            }
+                            let open = t_folder.clone();
+                            menu.separator().item(
+                                PopupMenuItem::new(strings.open_file_or_folder)
+                                    .on_click(move |_, window, cx| open(window, cx)),
+                            )
                         }),
                 ),
         );
@@ -1335,6 +1370,7 @@ fn render_icon_btn<F>(
     icon_path: &'static str,
     active: bool,
     theme: &ThemeColors,
+    button_size: f32,
     handler: F,
 ) -> impl IntoElement
 where
@@ -1347,8 +1383,8 @@ where
             let t = text.clone();
             cx.new(|_| DrawerTooltipView { text: t }).into()
         })
-        .w(px(28.))
-        .h(px(28.))
+        .size(px(button_size))
+        .flex_shrink_0()
         .rounded_md()
         .cursor_pointer()
         .flex()

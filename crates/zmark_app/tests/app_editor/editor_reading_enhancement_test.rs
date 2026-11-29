@@ -4,16 +4,15 @@ use zmark_app::views::editor::{
 };
 use zmark_app::views::workspace::{adaptive_header_padding, CANVAS_TITLE_LEFT_MARGIN};
 
-/// Requirement 1: Canvas title left margin aligns with content margin (ADR 0036)
-/// In all view modes with drawer open, header padding (8px) + title inner padding (8px)
-/// equals CANVAS_TITLE_LEFT_MARGIN (16.0px), aligning title text with content margin.
+/// The title stays 12px from the divider, independently of the body column.
+/// The collapsed header still clears native traffic lights and the expand button.
 #[test]
-fn test_canvas_title_left_margin_aligns_with_content_margin() {
-    assert_eq!(CANVAS_TITLE_LEFT_MARGIN, 16.0);
+fn test_canvas_title_left_margin_matches_header_inset() {
+    assert_eq!(CANVAS_TITLE_LEFT_MARGIN, 12.0);
 
-    // 1. Drawer open state (aligns with 16px content margin across all modes):
+    // 1. Drawer open state: 4px header inset plus 8px inside the title.
     let header_pl_open = adaptive_header_padding(true, false, true);
-    assert_eq!(header_pl_open, 8.0);
+    assert_eq!(header_pl_open, 4.0);
     let title_pill_px = 8.0; // px_2 inner padding
     let actual_title_text_x = header_pl_open + title_pill_px;
     assert_eq!(actual_title_text_x, CANVAS_TITLE_LEFT_MARGIN);
