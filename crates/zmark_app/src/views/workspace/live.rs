@@ -26,6 +26,7 @@ struct Row {
     y: f32,
     width: f32,
     height: f32,
+    ink_center_y: f32,
 }
 
 #[derive(Clone)]
@@ -351,6 +352,47 @@ fn shape(
     )
 }
 
+fn ink_center_y(shaped: &ShapedLine, row_height: f32, window: &Window) -> f32 {
+    // Match ShapedLine::paint's baseline, then convert font coordinates (y up)
+    // into canvas coordinates (y down). The row box includes asymmetric font
+    // leading, so its center is not necessarily the visible text's center.
+    let baseline =
+        (row_height - f32::from(shaped.ascent + shaped.descent)) * 0.5 + f32::from(shaped.ascent);
+    let mut top = f32::INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    let mut measured = HashMap::new();
+    for run in &shaped.runs {
+        for glyph in &run.glyphs {
+            let Some(ch) = shaped
+                .text
+                .get(glyph.index..)
+                .and_then(|s| s.chars().next())
+            else {
+                continue;
+            };
+            if ch.is_whitespace() {
+                continue;
+            }
+            let bounds = measured.entry((run.font_id, ch)).or_insert_with(|| {
+                window
+                    .text_system()
+                    .typographic_bounds(run.font_id, shaped.font_size, ch)
+                    .ok()
+            });
+            if let Some(bounds) = bounds.as_ref().filter(|b| b.size.height > px(0.)) {
+                let origin = baseline + f32::from(glyph.position.y);
+                top = top.min(origin - f32::from(bounds.bottom()));
+                bottom = bottom.max(origin - f32::from(bounds.top()));
+            }
+        }
+    }
+    if top.is_finite() && bottom.is_finite() && bottom > top {
+        (top + bottom) * 0.5
+    } else {
+        row_height * 0.5
+    }
+}
+
 fn layout_line(
     line: &LiveLine,
     width: f32,
@@ -450,6 +492,7 @@ fn layout_line(
             for col in filled..=b {
                 positions[col - a] = f32::from(shaped.width);
             }
+            let ink_center_y = ink_center_y(&shaped, row_height, window);
             rows.push(Row {
                 shaped,
                 source: a..b,
@@ -458,6 +501,7 @@ fn layout_line(
                 y: top + sub as f32 * row_height,
                 width: available,
                 height: row_height,
+                ink_center_y,
             });
             sub += 1;
             if end >= glyphs.len() {
@@ -476,6 +520,7 @@ fn layout_line(
         for row in &mut rows {
             row.positions = Arc::new(vec![width - 2.; line.len + 1]);
             row.height = 28.;
+            row.ink_center_y = row.height * 0.5;
         }
         height = 28.;
     }
@@ -1408,16 +1453,24 @@ impl WorkspaceView {
                                         && cursor.1 <= r.visual.char_start + r.visual.char_len
                                 })
                                 .map(|r| {
-                                    // Follow the rendered row, including heading scaling,
-                                    // leaving a small, balanced gap above and below.
                                     let height = f32::from(r.bounds.size.height) * 0.9;
+                                    let center = source
+                                        .live_editor
+                                        .lines
+                                        .get(r.visual.physical_line_idx)
+                                        .and_then(|line| {
+                                            source.live_editor.layouts.get(&line_id(line))
+                                        })
+                                        .and_then(|layout| layout.rows.get(r.visual.subline_idx))
+                                        .map_or(f32::from(r.bounds.size.height) * 0.5, |row| {
+                                            row.ink_center_y
+                                        });
                                     Bounds::new(
                                         point(
                                             r.bounds.left()
                                                 + px(r.positions[(cursor.1 - r.visual.char_start)
                                                     .min(r.positions.len() - 1)]),
-                                            r.bounds.top()
-                                                + (r.bounds.size.height - px(height)) * 0.5,
+                                            r.bounds.top() + px(center - height * 0.5),
                                         ),
                                         size(px(2.), px(height)),
                                     )
