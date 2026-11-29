@@ -153,7 +153,13 @@ impl SettingsWindowView {
         if let Some(ws) = workspace.upgrade() {
             cx.observe(&ws, |this, ws, cx| {
                 let ws_ref = ws.read(cx);
+                if this.preferences.font_family != ws_ref.state.preferences.font_family
+                    || this.preferences.code_font_family != ws_ref.state.preferences.code_font_family {
+                    this.font_selects = None;
+                    this.font_select_subs.clear();
+                }
                 this.preferences = ws_ref.state.preferences.clone();
+                this.current_tab = ws_ref.state.settings_tab;
                 this.theme = ws_ref.state.theme.clone();
                 this.strings = ws_ref.state.strings;
                 this.update_status = ws_ref.update_status.clone();
@@ -349,6 +355,12 @@ impl SettingsWindowView {
         let Some(action) = self.recording_shortcut else {
             return false;
         };
+        if crate::actions::is_quit_shortcut(keystroke, os) {
+            self.stop_recording_shortcut();
+            self.shortcut_notice = None;
+            cx.notify();
+            return false;
+        }
         if keystroke.is_modifier_key() {
             return false;
         }
@@ -576,6 +588,9 @@ impl Render for SettingsWindowView {
                     this.shortcut_notice = None;
                 }
                 this.current_tab = tab;
+                if let Some(ws) = this.workspace.upgrade() {
+                    ws.update(cx, |ws, cx| { ws.state.set_settings_tab(tab); cx.notify(); });
+                }
                 cx.notify();
             });
         });

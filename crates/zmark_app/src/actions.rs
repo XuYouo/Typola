@@ -34,7 +34,8 @@ actions!(
         SourceIndent,
         SourceOutdent,
         NextDocument,
-        PreviousDocument
+        PreviousDocument,
+        Quit
     ]
 );
 
@@ -114,6 +115,7 @@ pub fn sync_key_bindings(preferences: &Preferences, cx: &mut App) {
         if matches!(action, ShortcutActionId::ToggleSourceMode | ShortcutActionId::ToggleSplitMode | ShortcutActionId::TogglePreviewMode) { continue; }
         let spec = preferences.shortcut_spec(action);
         if let Some(ks) = parse_shortcut_spec(spec, os) {
+            if is_quit_shortcut(&ks, os) { continue; }
             primary_taken.push(ks);
             custom_specs.push((action, spec.to_string()));
         }
@@ -159,6 +161,10 @@ pub fn sync_key_bindings(preferences: &Preferences, cx: &mut App) {
     }
 
     cx.bind_keys(bindings);
+    // App-wide, including Settings and text inputs. Keep it after custom keys.
+    if os == OperatingSystem::Mac {
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    }
 }
 
 fn parse_ctx(expr: &'static str) -> Option<std::rc::Rc<KeyBindingContextPredicate>> {
@@ -212,6 +218,7 @@ fn is_managed_zmark_action(action: &dyn Action) -> bool {
             | "zmark::NextDocument"
             | "zmark::PreviousDocument"
             | "zmark::ActivateDocument"
+            | "zmark::Quit"
     )
 }
 
@@ -271,6 +278,7 @@ pub fn recordable_shortcut_spec(
     if keystroke.is_modifier_key() || keystroke.key.is_empty() {
         return None;
     }
+    if is_quit_shortcut(keystroke, os) { return None; }
     let has_primary_mod =
         keystroke.modifiers.platform || keystroke.modifiers.control || keystroke.modifiers.alt;
     if !has_primary_mod && !is_function_key(&keystroke.key) {
@@ -309,4 +317,10 @@ fn is_function_key(key: &str) -> bool {
         .strip_prefix('f')
         .and_then(|n| n.parse::<u8>().ok())
         .is_some_and(|n| (1..=35).contains(&n))
+}
+
+/// macOS reserves Command+Q for the application exit flow.
+pub fn is_quit_shortcut(key: &Keystroke, os: OperatingSystem) -> bool {
+    os == OperatingSystem::Mac && parse_shortcut_spec("cmd-q", os)
+        .is_some_and(|quit| same_keystroke(key, &quit))
 }

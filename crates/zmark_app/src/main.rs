@@ -86,6 +86,8 @@ fn main() {
             });
             let focus_handle = view.read(cx).focus_handle.clone();
             window.focus(&focus_handle, cx);
+            #[cfg(target_os = "macos")]
+            zmark_app::native_menu::init(&view, window, cx);
 
             let view_close = view.clone();
             window.on_window_should_close(cx, move |window, cx| {

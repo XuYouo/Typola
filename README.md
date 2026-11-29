@@ -177,3 +177,5 @@ Third-party components keep their own licenses: the UI icons come from [Lucide](
 - [LINUX DO](https://linux.do/): a sincere, friendly and professional tech community
 
 Live editor design and reference source commits: [ADR 0042](docs/adr/0042-live-markdown-editor.md). Incremental edits, background parsing and isolated caret rendering: [ADR 0043](docs/adr/0043-live-rendering-performance.md).
+
+On macOS, appearance, fonts, layout, saving and language preferences are also available in the native menu bar. Command+Q uses the unsaved-document confirmation flow from any window. See [ADR 0044](docs/adr/0044-macos-settings-and-menu-bar.md).

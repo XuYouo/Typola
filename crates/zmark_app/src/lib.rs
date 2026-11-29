@@ -8,6 +8,8 @@ pub mod assets;
 pub mod editor_engine;
 pub mod frame_probe;
 pub mod local_images;
+#[cfg(target_os = "macos")]
+pub mod native_menu;
 pub mod platform;
 pub mod state;
 pub mod syntax;

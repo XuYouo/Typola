@@ -182,6 +182,7 @@ pub struct WorkspaceView {
     pub drawer_closing: bool,
     drawer_close_task: Option<Task<()>>,
     pub settings_window: Option<WindowHandle<gpui_component::Root>>,
+    settings_window_opening: bool,
     pub copied_code_hash: Option<(u64, std::time::Instant)>,
     pub last_scroll_origin: Option<(ScrollOrigin, std::time::Instant)>,
     pub lightbox: LightboxState,
@@ -197,7 +198,6 @@ pub struct WorkspaceView {
     dirty_pulse_generation: u64,
     export_press_generation: u64,
     update_press_generation: u64,
-    settings_press_generation: u64,
     tab_bar_scroll: ScrollHandle,
     pub update_config: UpdateConfig,
     pub update_status: UpdateStatus,
@@ -381,6 +381,7 @@ impl WorkspaceView {
             drawer_closing: false,
             drawer_close_task: None,
             settings_window: None,
+            settings_window_opening: false,
             copied_code_hash: None,
             last_scroll_origin: None,
             lightbox: LightboxState::new(),
@@ -395,7 +396,6 @@ impl WorkspaceView {
             dirty_pulse_generation: 0,
             export_press_generation: 0,
             update_press_generation: 0,
-            settings_press_generation: 0,
             tab_bar_scroll: ScrollHandle::new(),
             update_config,
             update_status: UpdateStatus::Idle,
@@ -2673,6 +2673,7 @@ impl WorkspaceView {
     }
 
     pub fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        if self.settings_window_opening || self.workspace_shortcut_blocked() { return; }
         if let Some(existing) = &self.settings_window {
             if existing
                 .update(cx, |_, window, _| {
@@ -2683,6 +2684,8 @@ impl WorkspaceView {
                 return;
             }
         }
+        self.settings_window = None;
+        self.settings_window_opening = true;
         let workspace = cx.entity().clone();
         let ws = cx.entity().downgrade();
         let preferences = self.state.preferences.clone();
@@ -2709,11 +2712,17 @@ impl WorkspaceView {
                     cx.new(|cx| gpui_component::Root::new(view, window, cx))
                 },
             );
-            if let Ok(h) = handle {
-                let _ = workspace.update(cx, |this, _cx| {
-                    this.settings_window = Some(h);
-                });
-            }
+            let _ = workspace.update(cx, |this, cx| {
+                this.settings_window_opening = false;
+                match handle {
+                    Ok(h) => {
+                        this.settings_window = Some(h);
+                        let _ = h.update(cx, |_, window, _| window.activate_window());
+                    }
+                    Err(error) => this.error_banner = Some(format!("打开设置失败：{error}")),
+                }
+                cx.notify();
+            });
         });
     }
 
@@ -3530,13 +3539,18 @@ impl WorkspaceView {
         allow
     }
 
-    /// Re-fronts the main window when macOS activates the app (Dock click).
-    ///
-    /// GPUI's macOS reopen callback only runs when no window is visible, so an
-    /// app whose window is behind another app or on another Space gets no
-    /// application-level handling. Ordering the existing window front on the
-    /// inactive → active transition covers both cases and is idempotent when
-    /// the window is already frontmost.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_busy {
+            self.error_banner = Some("文件操作正在进行，请完成后退出。".into());
+            cx.notify();
+            return;
+        }
+        self.pending_restart = false;
+        if self.on_window_should_close(Some(window), cx) { cx.quit(); }
+    }
+
+    /// Refresh documents on activation without ordering this window above an
+    /// auxiliary window opened by the same mouse event.
     pub fn install_window_activation_observer(
         &mut self,
         window: &mut Window,
@@ -3552,11 +3566,6 @@ impl WorkspaceView {
                     Err(error) => this.error_banner = Some(format!("检查磁盘文件失败：{error}")),
                 }
                 cx.notify();
-            }
-            if cfg!(target_os = "macos")
-                && crate::platform::should_front_window(this.window_was_active, active)
-            {
-                window.activate_window();
             }
             this.window_was_active = active;
         });
@@ -3897,19 +3906,17 @@ impl WorkspaceView {
                                     this.trigger_export_html(window, cx);
                                 }),
                             ))
-                            .child(render_animated_icon_button(
-                                "btn_settings",
-                                tip_settings,
-                                theme,
-                                render_settings_icon(theme.text_muted),
-                                reduce_motion,
-                                self.settings_press_generation,
-                                cx.listener(|this, _, _window, cx| {
-                                    this.settings_press_generation =
-                                        this.settings_press_generation.wrapping_add(1);
+                            .child(div().id("btn_settings")
+                                .tooltip(move |_, cx| { let text = tip_settings.clone(); cx.new(|_| TooltipView { text }).into() })
+                                .size(px(28.)).rounded(px(6.)).cursor_pointer()
+                                .flex().items_center().justify_center()
+                                .hover(|s| s.bg(theme.hover_bg()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.open_settings_window(cx);
-                                }),
-                            )),
+                                }))
+                                .child(render_settings_icon(theme.text_muted))),
                     ).into_any_element() }
 )
             .when(cfg!(target_os = "windows") && !is_fullscreen, |el| {
