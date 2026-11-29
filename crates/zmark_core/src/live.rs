@@ -60,6 +60,10 @@ impl LiveLine {
             stops.push(glyph.source.start);
             stops.push(glyph.source.end);
         }
+        for cell in &self.cells {
+            stops.push(cell.start);
+            stops.push(cell.end);
+        }
         stops.push(self.len);
         stops.sort_unstable();
         stops.dedup();

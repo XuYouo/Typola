@@ -557,27 +557,45 @@ impl WorkspaceView {
             if cell > 0 {
                 Some((line, current.cells[cell - 1].start))
             } else {
-                (0..line).rev().find_map(|l| {
-                    self.live_line(l)
-                        .filter(|p| matches!(p.kind, LineKind::Table { .. }))
-                        .and_then(|p| p.cells.last())
-                        .map(|c| (l, c.start))
-                })
+                (0..line)
+                    .rev()
+                    .take_while(|l| {
+                        self.live_line(*l).is_some_and(|p| {
+                            matches!(p.kind, LineKind::Table { .. } | LineKind::TableSeparator)
+                        })
+                    })
+                    .find_map(|l| {
+                        self.live_line(l)
+                            .filter(|p| matches!(p.kind, LineKind::Table { .. }))
+                            .and_then(|p| p.cells.last())
+                            .map(|c| (l, c.start))
+                    })
             }
         } else if cell + 1 < current.cells.len() {
             Some((line, current.cells[cell + 1].start))
         } else {
-            (line + 1..self.live_editor.lines.len()).find_map(|l| {
-                self.live_line(l)
-                    .filter(|p| matches!(p.kind, LineKind::Table { .. }))
-                    .and_then(|p| p.cells.first())
-                    .map(|c| (l, c.start))
-            })
+            (line + 1..self.live_editor.lines.len())
+                .take_while(|l| {
+                    self.live_line(*l).is_some_and(|p| {
+                        matches!(p.kind, LineKind::Table { .. } | LineKind::TableSeparator)
+                    })
+                })
+                .find_map(|l| {
+                    self.live_line(l)
+                        .filter(|p| matches!(p.kind, LineKind::Table { .. }))
+                        .and_then(|p| p.cells.first())
+                        .map(|c| (l, c.start))
+                })
         };
         if let Some((l, c)) = target {
             let c = self
                 .live_line(l)
-                .and_then(|p| p.glyphs.iter().find(|g| g.source.start >= c))
+                .and_then(|p| {
+                    let cell = p.cells.iter().find(|cell| cell.start == c)?;
+                    p.glyphs
+                        .iter()
+                        .find(|g| g.source.start >= cell.start && g.source.end <= cell.end)
+                })
                 .map_or(c, |g| g.source.start);
             self.state.editor.set_cursor(l, c);
             self.live_editor.reveal = true;
@@ -858,6 +876,37 @@ impl WorkspaceView {
             .editor_content_bounds
             .map_or(700., |b| f32::from(b.size.height));
         let offset = (-f32::from(scroll.offset().y)).max(0.);
+        // A reveal can jump beyond the previously measured viewport. Settle its
+        // visible heights before placing any rows, including empty table cells.
+        for _ in 0..3 {
+            let first = self
+                .live_editor
+                .tops
+                .partition_point(|y| *y < (offset - 200.).max(0.))
+                .saturating_sub(1);
+            let last = self
+                .live_editor
+                .tops
+                .partition_point(|y| *y < offset + viewport + 200.)
+                .min(self.live_editor.lines.len());
+            let mut changed = false;
+            for index in first..last {
+                let before = self.live_editor.heights[index];
+                self.live_editor.ensure_layout(
+                    index,
+                    width,
+                    font_size,
+                    line_height,
+                    &theme,
+                    window,
+                );
+                changed |= (before - self.live_editor.heights[index]).abs() > 0.1;
+            }
+            if !changed {
+                break;
+            }
+            self.live_editor.rebuild_tops();
+        }
         let first = self
             .live_editor
             .tops
