@@ -28,8 +28,8 @@ pub fn parse_debounce(bytes: usize) -> Option<Duration> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
-    Source,
     #[default]
+    Source,
     Split,
     Preview,
 }
@@ -531,7 +531,7 @@ impl AppState {
             _isolated_preferences_dir: None,
             welcome_key: None,
             editor,
-            view_mode: ViewMode::Split,
+            view_mode: ViewMode::Source,
             drawer_open: false,
             drawer_tab: DrawerTab::Files,
             settings_tab: SettingsTab::Appearance,

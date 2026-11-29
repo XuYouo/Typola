@@ -7,5 +7,6 @@ pub mod document;
 pub mod export;
 pub mod file_ops;
 pub mod i18n;
+pub mod live;
 pub mod mermaid;
 pub mod syntax;

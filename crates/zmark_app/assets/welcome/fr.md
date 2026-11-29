@@ -2,7 +2,7 @@
 
 ![Espace de travail partagé ZMark](zmark-asset://welcome/hero.svg)
 
-> Un éditeur Markdown local et espace de lecture natif ultra-rapide conçu avec **Rust + GPUI**.<br/>Modifiez librement ce document à gauche et observez l'aperçu synchronisé répondre bloc par bloc à droite.
+> Un éditeur Markdown local et espace de lecture natif ultra-rapide conçu avec **Rust + GPUI**.<br/>Modifiez directement le document mis en forme ; le Markdown se met à jour pendant la saisie.
 
 [toc]
 
@@ -11,10 +11,10 @@
 ## 1. Prise en main : capacités clés de ZMark
 
 1. **Fichiers locaux et brouillons** : `Cmd+O` ouvre un `.md`, `Cmd+N` crée un brouillon, ou **glissez-déposez des fichiers Markdown, dossiers et images** dans la fenêtre.
-2. **Trois modes de vue** : alternez entre **Source** (`Cmd+1`), **Vue partagée** (`Cmd+2`) et **Aperçu** (`Cmd+3`) avec défilement fluide et synchronisé.
+2. **Édition en direct : titres, listes et texte mis en forme dans une seule surface.**
 3. **Barre latérale et sommaire interactif** : `Cmd+Shift+B` ouvre la barre latérale et `Cmd+Shift+O` bascule entre **Fichiers** et **Plan** ; un marqueur `[toc]` génère aussi un bloc sommaire cliquable dans le document.
 4. **Enregistrement, renommage et export HTML** : `Cmd+S` enregistre, un **double-clic sur le titre** renomme sur place, et `Cmd+Shift+E` exporte un HTML autonome.
-5. **7 palettes et raccourcis personnalisables** : `Cmd+,` ouvre les paramètres avec 19 couleurs éditables et **17 raccourcis enregistrables au clic**.
+5. **8 palettes et raccourcis personnalisables** : `Cmd+,` ouvre les paramètres avec 19 couleurs éditables et **18 raccourcis enregistrables au clic**.
 6. **SVG vectoriel et visionneuse HiDPI** : cliquez sur une image locale, une illustration SVG ou un diagramme Mermaid pour l'ouvrir dans la visionneuse zoomable.
 
 ---
@@ -24,12 +24,12 @@
 Essayez chaque point, puis remplacez son `[ ]` par `[x]` dans la source à gauche :
 
 - [ ] **Polices du texte et du code séparées** : ouvrez les réglages avec `Cmd+,`, puis choisissez la **Police du texte** et la **Police du code** dans **Apparence → Polices**. Les listes permettent de rechercher les polices installées. La police du texte sert aussi à l'interface.
-- [ ] **Largeur de lecture à la souris** : passez en aperçu avec `Cmd+3`, puis faites glisser un bord de la colonne de texte. Un double-clic sur le bord rétablit la largeur par défaut. **Éditeur & Sauvegarde → Largeur de colonne** propose aussi des préréglages.
+- [ ] Largeur de lecture : choisissez-la dans Réglages → Éditeur et sauvegarde.
 - [ ] **Largeur de la barre latérale** : affichez-la avec `Cmd+Shift+B`, puis faites glisser son bord droit. Un double-clic rétablit la largeur par défaut.
 - [ ] **Épingler les fichiers fréquents** : faites un clic droit sur un fichier ou un dossier de la barre latérale et choisissez **Épingler en haut**. Il passe en tête de son dossier.
 - [ ] **Gestes dans la visionneuse** : cliquez sur une illustration ou un diagramme plus bas. Zoomez avec la molette ou en pinçant le trackpad, et déplacez l'image à deux doigts sur un trackpad de Mac. Le sens du défilement suit le réglage du système.
 - [ ] **Activer la barre d'onglets** : appuyez sur `Cmd+,` pour ouvrir les réglages et activez **Afficher la barre d'onglets** dans **Éditeur et enregistrement**. Les documents ouverts deviennent des onglets dans l'en-tête ; glissez pour les réordonner, `Ctrl+Tab` pour passer de l'un à l'autre.
-- [ ] **Modifier directement dans l'aperçu** : sur la même page, activez **Modifier dans l'aperçu**, appuyez sur `Cmd+3` pour l'aperçu, puis cliquez sur un paragraphe, une liste ou un bloc de code. Il se transforme sur place en son Markdown source ; `Échap` pour terminer.
+- [ ] Thème Notion et curseur fluide : choisissez Notion dans Apparence. Réduire les animations désactive le mouvement.
 - [ ] **Ouvrir des fichiers rapidement** : `Cmd+O` pour choisir un fichier, ou **Ouvrir un fichier ou dossier** en haut de la barre latérale pour choisir un fichier ou ajouter un dossier entier. Vous pouvez aussi **glisser** un fichier `.md` ou un dossier depuis le Finder ou votre gestionnaire de fichiers dans la fenêtre ; un dossier apparaît dans la barre latérale.
 - [ ] **Reprendre là où vous en étiez** : au lancement, ZMark rouvre les fichiers ouverts lors de la dernière fermeture. Un double-clic sur un fichier `.md` dans le Finder ou le gestionnaire de fichiers ouvre directement ce fichier.
 
@@ -62,7 +62,6 @@ Essayez chaque point, puis remplacez son `[ ]` par `[x]` dans la source à gauch
 | Fonction | Raccourci (Mac / Win & Linux) | Détails |
 | --- | --- | --- |
 | Ouvrir / Nouveau brouillon | `Cmd+O` / `Cmd+N` | Travaillez sur vos dossiers et brouillons |
-| Source / Partagé / Aperçu | `Cmd+1` / `Cmd+2` / `Cmd+3` | Défilement synchronisé et fluide |
 | Barre latérale / Plan | `Cmd+Shift+B` / `Cmd+Shift+O` | Arborescence, filtre et titres cliquables |
 | Rechercher dans le fichier | `Cmd+F` (`Cmd+G` suivant) | Compteur en direct et saut rapide |
 | Export HTML autonome | `Cmd+Shift+E` | Page HTML autonome avec styles intégrés |
@@ -81,7 +80,7 @@ fn main() {
 ```json
 {
   "editor": "ZMark",
-  "views": ["source", "split", "preview"],
+  "views": ["live"],
   "tocBlock": true,
   "vectorSvgLightbox": true
 }

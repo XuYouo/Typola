@@ -1,0 +1,1442 @@
+//! Native live Markdown: cached source projections, lazily shaped visible lines,
+//! and one input handler/undo stack shared with the existing editor engine.
+use super::{SourceRow, WorkspaceView};
+use crate::{
+    editor_engine::VisualLine, local_images::ImageState, state::DocKey, theme::ThemeColors,
+};
+use gpui::{prelude::*, *};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Range,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use zmark_core::live::{Glyph, LineKind, LiveLine};
+
+const PAGE_TOP: f32 = 28.0;
+const PAGE_BOTTOM: f32 = 160.0;
+
+#[derive(Clone)]
+struct Row {
+    shaped: ShapedLine,
+    source: Range<usize>,
+    positions: Arc<Vec<f32>>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+#[derive(Clone)]
+struct Layout {
+    rows: Vec<Row>,
+    height: f32,
+}
+
+struct Chunk {
+    range: Range<usize>,
+    lines: Vec<Arc<LiveLine>>,
+}
+
+#[derive(Default)]
+struct Caret {
+    current: Option<Bounds<Pixels>>,
+    target: Option<Bounds<Pixels>>,
+    from: Option<Bounds<Pixels>>,
+    started: Option<Instant>,
+    activity: Option<Instant>,
+    identity: Option<(usize, usize, usize)>,
+}
+
+#[derive(Default)]
+pub(super) struct LiveEditor {
+    pub scroll: ScrollHandle,
+    source: Option<Arc<Vec<String>>>,
+    document: Option<DocKey>,
+    revision: usize,
+    chunks: HashMap<u64, Chunk>,
+    lines: Vec<Arc<LiveLine>>,
+    layouts: HashMap<usize, Arc<Layout>>,
+    tops: Vec<f32>,
+    offsets: Vec<usize>,
+    heights: Vec<f32>,
+    layout_key: String,
+    caret: Arc<Mutex<Caret>>,
+    last_cursor: Option<(usize, usize, usize)>,
+    scroll_positions: HashMap<DocKey, Point<Pixels>>,
+    pub reveal: bool,
+}
+
+fn hash_lines(lines: &[String]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lines.hash(&mut h);
+    h.finish()
+}
+
+fn line_id(line: &Arc<LiveLine>) -> usize {
+    Arc::as_ptr(line) as usize
+}
+
+impl LiveEditor {
+    fn update(
+        &mut self,
+        source: Arc<Vec<String>>,
+        document: Option<DocKey>,
+        revision: usize,
+        width: f32,
+        font: f32,
+        lh: f32,
+        theme: &ThemeColors,
+    ) {
+        if self.document != document {
+            if let Some(key) = self.document.take() {
+                self.scroll_positions.insert(key, self.scroll.offset());
+            }
+            self.scroll.set_offset(
+                document
+                    .as_ref()
+                    .and_then(|d| self.scroll_positions.get(d))
+                    .copied()
+                    .unwrap_or_default(),
+            );
+            self.document = document;
+            self.source = None;
+            self.last_cursor = None;
+            *self.caret.lock().unwrap() = Caret::default();
+        }
+        let key = format!(
+            "{}:{}:{}:{theme:?}",
+            width.round(),
+            crate::platform::font_layout_key(font),
+            lh
+        );
+        let changed = self.revision != revision
+            || self
+                .source
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &source));
+        if !changed && self.layout_key == key {
+            return;
+        }
+        if changed {
+            let old = std::mem::take(&mut self.chunks);
+            self.lines.clear();
+            for range in zmark_core::live::chunk_ranges(&source) {
+                let hash = hash_lines(&source[range.clone()]);
+                let projected = match old.get(&hash).filter(|c| {
+                    self.source
+                        .as_ref()
+                        .is_some_and(|s| s[c.range.clone()] == source[range.clone()])
+                }) {
+                    Some(chunk) => chunk.lines.clone(),
+                    None => {
+                        let mut projected =
+                            zmark_core::live::project(&source[range.clone()].join("\n"));
+                        // The existing bounded highlighter is only called for a
+                        // changed code chunk, never during caret animation.
+                        if projected.first().is_some_and(|l| l.kind == LineKind::Fence) {
+                            let tokens =
+                                super::block_edit::code_block_tokens(&source[range.clone()]);
+                            for (line, tokens) in projected.iter_mut().zip(tokens) {
+                                let mut col = 0;
+                                let line = Arc::make_mut(line);
+                                for token in tokens {
+                                    use crate::views::editor::MarkdownTokenKind as K;
+                                    use zmark_core::syntax::SyntaxRole as R;
+                                    let role = match token.kind {
+                                        K::Keyword => R::Keyword,
+                                        K::Function => R::Function,
+                                        K::Attribute => R::Attribute,
+                                        K::StringLiteral => R::String,
+                                        K::Number => R::Number,
+                                        K::Comment => R::Comment,
+                                        _ => R::Plain,
+                                    };
+                                    let end = col + token.text.chars().count();
+                                    for glyph in &mut line.glyphs {
+                                        if glyph.source.start >= col && glyph.source.start < end {
+                                            glyph.style.syntax = Some(role);
+                                        }
+                                    }
+                                    col = end;
+                                }
+                            }
+                        }
+                        projected
+                    }
+                };
+                self.lines.extend(projected.iter().cloned());
+                self.chunks.insert(
+                    hash,
+                    Chunk {
+                        range,
+                        lines: projected,
+                    },
+                );
+            }
+            self.source = Some(source);
+            self.revision = revision;
+        }
+        if self.layout_key != key {
+            self.layouts.clear();
+        }
+        self.layout_key = key;
+        let ids: std::collections::HashSet<usize> = self.lines.iter().map(line_id).collect();
+        self.layouts.retain(|id, _| ids.contains(id));
+        self.heights = self
+            .lines
+            .iter()
+            .map(|l| {
+                self.layouts.get(&line_id(l)).map_or_else(
+                    || {
+                        let scale = heading_scale(l.kind);
+                        let wrap = ((l.glyphs.len() as f32 * font * 0.55) / width.max(80.))
+                            .ceil()
+                            .max(1.);
+                        font * scale * lh * wrap
+                            + line_padding(l.kind)
+                            + (l.images.len()
+                                + usize::from(l.diagram.is_some())
+                                + usize::from(l.kind == LineKind::Toc))
+                                as f32
+                                * 240.
+                    },
+                    |layout| layout.height,
+                )
+            })
+            .collect();
+        let mut offset = 0;
+        self.offsets = self
+            .lines
+            .iter()
+            .map(|line| {
+                let start = offset;
+                offset += line.len + 1;
+                start
+            })
+            .collect();
+        self.rebuild_tops();
+    }
+
+    fn rebuild_tops(&mut self) {
+        self.tops.clear();
+        let mut y = PAGE_TOP;
+        for h in &self.heights {
+            self.tops.push(y);
+            y += h;
+        }
+        self.tops.push(y);
+    }
+
+    fn ensure_layout(
+        &mut self,
+        index: usize,
+        width: f32,
+        font: f32,
+        lh: f32,
+        theme: &ThemeColors,
+        window: &Window,
+    ) -> Arc<Layout> {
+        let line = &self.lines[index];
+        let id = line_id(line);
+        if let Some(layout) = self.layouts.get(&id) {
+            return layout.clone();
+        }
+        let layout = Arc::new(layout_line(line, width, font, lh, theme, window));
+        self.heights[index] = layout.height;
+        self.layouts.insert(id, layout.clone());
+        layout
+    }
+}
+
+fn heading_scale(kind: LineKind) -> f32 {
+    match kind {
+        LineKind::Heading(1) => 1.875,
+        LineKind::Heading(2) => 1.5,
+        LineKind::Heading(3) => 1.25,
+        LineKind::Heading(_) => 1.1,
+        LineKind::Fence => 0.78,
+        _ => 1.0,
+    }
+}
+fn line_padding(kind: LineKind) -> f32 {
+    match kind {
+        LineKind::Heading(_) => 18.,
+        LineKind::Table { .. } => 12.,
+        LineKind::Code => 0.,
+        LineKind::Fence => 8.,
+        _ => 4.,
+    }
+}
+
+fn shape(
+    glyphs: &[Glyph],
+    kind: LineKind,
+    font_size: f32,
+    theme: &ThemeColors,
+    window: &Window,
+) -> (ShapedLine, Vec<usize>) {
+    let mut text = String::new();
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut bytes = Vec::with_capacity(glyphs.len() + 1);
+    for glyph in glyphs {
+        bytes.push(text.len());
+        if glyph.text == "\n" {
+            continue;
+        }
+        text.push_str(&glyph.text);
+        let s = &glyph.style;
+        let code = s.code || matches!(kind, LineKind::Code | LineKind::Fence);
+        let mut font = font(if code {
+            crate::platform::mono_font()
+        } else {
+            crate::platform::ui_font()
+        });
+        if s.bold
+            || matches!(
+                kind,
+                LineKind::Heading(_) | LineKind::Table { header: true }
+            )
+        {
+            font.weight = FontWeight::SEMIBOLD;
+        }
+        if s.italic {
+            font.style = FontStyle::Italic;
+        }
+        let color = if matches!(kind, LineKind::Fence) {
+            theme.text_muted
+        } else if let Some(role) = s.syntax {
+            theme.syntax_color_for_role(role)
+        } else if s.link.is_some() {
+            theme.syntax_link
+        } else if s.code && kind != LineKind::Code {
+            theme.syntax_inline_code
+        } else {
+            theme.text_primary
+        };
+        let run = TextRun {
+            len: glyph.text.len(),
+            font,
+            color,
+            background_color: (s.code && kind == LineKind::Text).then_some(theme.code_bg),
+            underline: s.link.as_ref().map(|_| UnderlineStyle {
+                thickness: px(1.),
+                color: Some(theme.syntax_link.opacity(0.45)),
+                wavy: false,
+            }),
+            strikethrough: s.strike.then_some(StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(theme.text_muted),
+            }),
+        };
+        if let Some(last) = runs.last_mut().filter(|last| {
+            last.font == run.font
+                && last.color == run.color
+                && last.background_color == run.background_color
+                && last.underline == run.underline
+                && last.strikethrough == run.strikethrough
+        }) {
+            last.len += run.len;
+        } else {
+            runs.push(run);
+        }
+    }
+    bytes.push(text.len());
+    (
+        window
+            .text_system()
+            .shape_line(text.into(), px(font_size), &runs, None),
+        bytes,
+    )
+}
+
+fn layout_line(
+    line: &LiveLine,
+    width: f32,
+    font: f32,
+    lh: f32,
+    theme: &ThemeColors,
+    window: &Window,
+) -> Layout {
+    let font_size = font * heading_scale(line.kind);
+    let row_height = font_size
+        * if matches!(line.kind, LineKind::Heading(_)) {
+            1.35
+        } else {
+            lh
+        };
+    let inset = (line.indent as f32 * 16.).min(width * 0.4)
+        + if line.bullet.is_some() || line.task.is_some() || line.quote {
+            26.
+        } else if line.kind == LineKind::Code {
+            12.
+        } else {
+            0.
+        };
+    let top = if matches!(line.kind, LineKind::Heading(_)) {
+        12.
+    } else {
+        line_padding(line.kind) * 0.5
+    };
+    let cells = if matches!(line.kind, LineKind::Table { .. }) && !line.cells.is_empty() {
+        line.cells.clone()
+    } else {
+        vec![0..line.len]
+    };
+    let cell_width = (width - inset) / cells.len() as f32;
+    let mut rows = Vec::new();
+    let mut max_height = row_height;
+    for (cell, source) in cells.iter().enumerate() {
+        let glyphs: Vec<Glyph> = line
+            .glyphs
+            .iter()
+            .filter(|g| g.source.start >= source.start && g.source.end <= source.end)
+            .cloned()
+            .collect();
+        let table = matches!(line.kind, LineKind::Table { .. });
+        let x = inset + cell as f32 * cell_width + if table { 10. } else { 0. };
+        let available = (cell_width - if table { 20. } else { 8. }).max(20.);
+        let (measured, bytes) = shape(&glyphs, line.kind, font_size, theme, window);
+        let mut start = 0;
+        let mut sub = 0;
+        loop {
+            let origin = measured.x_for_index(bytes[start]);
+            let mut end = start;
+            let mut last_break = None;
+            while end < glyphs.len() {
+                if glyphs[end].text == "\n" {
+                    end += 1;
+                    break;
+                }
+                if end > start
+                    && f32::from(measured.x_for_index(bytes[end + 1]) - origin) > available
+                {
+                    break;
+                }
+                if glyphs[end].text.chars().all(char::is_whitespace) {
+                    last_break = Some(end + 1);
+                }
+                end += 1;
+            }
+            if end < glyphs.len() {
+                if let Some(b) = last_break.filter(|b| *b > start) {
+                    end = b;
+                }
+            }
+            let slice = &glyphs[start..end];
+            let (shaped, boundaries) = shape(slice, line.kind, font_size, theme, window);
+            let a = if start == 0 {
+                source.start
+            } else {
+                glyphs[start].source.start
+            };
+            let b = if end == glyphs.len() {
+                source.end
+            } else {
+                glyphs[end].source.start
+            };
+            let mut positions = vec![0.; b.saturating_sub(a) + 1];
+            let mut filled = a;
+            for (i, glyph) in slice.iter().enumerate() {
+                let x0 = f32::from(shaped.x_for_index(boundaries[i]));
+                let x1 = f32::from(shaped.x_for_index(boundaries[i + 1]));
+                for col in filled..glyph.source.end.min(b) {
+                    positions[col - a] = x0;
+                }
+                positions[glyph.source.end.min(b) - a] = x1;
+                filled = glyph.source.end.min(b);
+            }
+            for col in filled..=b {
+                positions[col - a] = f32::from(shaped.width);
+            }
+            rows.push(Row {
+                shaped,
+                source: a..b,
+                positions: Arc::new(positions),
+                x,
+                y: top + sub as f32 * row_height,
+                width: available,
+                height: row_height,
+            });
+            sub += 1;
+            if end >= glyphs.len() {
+                break;
+            }
+            start = end;
+        }
+        max_height = max_height.max(sub as f32 * row_height);
+    }
+    let mut height = max_height + line_padding(line.kind);
+    if line.kind == LineKind::TableSeparator {
+        rows.clear();
+        height = 2.;
+    }
+    if line.kind == LineKind::Rule {
+        for row in &mut rows {
+            row.positions = Arc::new(vec![width - 2.; line.len + 1]);
+            row.height = 28.;
+        }
+        height = 28.;
+    }
+    // Reserve image height before the asynchronous decode. It stays stable as the
+    // image arrives, so text below it doesn't jump while typing or scrolling.
+    height += (line.images.len()
+        + usize::from(line.diagram.is_some())
+        + usize::from(line.kind == LineKind::Toc)) as f32
+        * 240.;
+    Layout { rows, height }
+}
+
+impl WorkspaceView {
+    pub(super) fn is_live_markdown(&self) -> bool {
+        self.state
+            .doc()
+            .path
+            .as_ref()
+            .is_none_or(|p| zmark_core::file_ops::is_markdown(p))
+    }
+
+    pub(super) fn live_line(&self, line: usize) -> Option<&LiveLine> {
+        self.live_editor.lines.get(line).map(AsRef::as_ref)
+    }
+
+    pub(super) fn live_delete_selection(&mut self) -> bool {
+        if !self.is_live_markdown() {
+            return false;
+        }
+        let Some((a, b)) = self.state.editor.selection() else {
+            return false;
+        };
+        let (line, start) = self.state.editor.position_for_offset(a);
+        let (end_line, end) = self.state.editor.position_for_offset(b);
+        if line != end_line
+            || self
+                .live_line(line)
+                .is_none_or(|l| matches!(l.kind, LineKind::Code | LineKind::Fence))
+        {
+            return false;
+        }
+        let range = empty_inline_range(&self.state.editor.lines[line], start..end);
+        let base = a - start;
+        let _ = self
+            .state
+            .editor
+            .replace_ranges(&[base + range.start..base + range.end], &[String::new()]);
+        true
+    }
+
+    pub(super) fn live_link_at(&self, position: Point<Pixels>) -> Option<String> {
+        let (_, line, col) = self.live_hit(position)?;
+        self.live_line(line)?
+            .glyphs
+            .iter()
+            .find(|g| g.source.start <= col && g.source.end >= col)?
+            .style
+            .link
+            .clone()
+    }
+
+    pub(super) fn live_table_tab(&mut self, back: bool) -> bool {
+        if !self.is_live_markdown() {
+            return false;
+        }
+        let (line, col) = self.state.editor.cursor();
+        let Some(current) = self
+            .live_line(line)
+            .filter(|l| matches!(l.kind, LineKind::Table { .. }))
+        else {
+            return false;
+        };
+        let cell = current
+            .cells
+            .iter()
+            .position(|c| col <= c.end)
+            .unwrap_or(current.cells.len().saturating_sub(1));
+        let target = if back {
+            if cell > 0 {
+                Some((line, current.cells[cell - 1].start))
+            } else {
+                (0..line).rev().find_map(|l| {
+                    self.live_line(l)
+                        .filter(|p| matches!(p.kind, LineKind::Table { .. }))
+                        .and_then(|p| p.cells.last())
+                        .map(|c| (l, c.start))
+                })
+            }
+        } else if cell + 1 < current.cells.len() {
+            Some((line, current.cells[cell + 1].start))
+        } else {
+            (line + 1..self.live_editor.lines.len()).find_map(|l| {
+                self.live_line(l)
+                    .filter(|p| matches!(p.kind, LineKind::Table { .. }))
+                    .and_then(|p| p.cells.first())
+                    .map(|c| (l, c.start))
+            })
+        };
+        if let Some((l, c)) = target {
+            let c = self
+                .live_line(l)
+                .and_then(|p| p.glyphs.iter().find(|g| g.source.start >= c))
+                .map_or(c, |g| g.source.start);
+            self.state.editor.set_cursor(l, c);
+            self.live_editor.reveal = true;
+        }
+        true
+    }
+
+    pub(super) fn live_hit(&self, position: Point<Pixels>) -> Option<(usize, usize, usize)> {
+        let rows = self.source_rows.lock().unwrap();
+        let distance = |r: &SourceRow| {
+            let dy = (position.y - r.bounds.top()).min(px(0.)).abs()
+                + (position.y - r.bounds.bottom()).max(px(0.));
+            let dx = (position.x - r.bounds.left()).min(px(0.)).abs()
+                + (position.x - r.bounds.right()).max(px(0.));
+            f32::from(dy) * 10000. + f32::from(dx)
+        };
+        let row = rows
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
+        let line = self.live_line(row.visual.physical_line_idx)?;
+        let x = f32::from(position.x - row.bounds.left());
+        let stops: Vec<usize> = line
+            .stops()
+            .into_iter()
+            .filter(|c| {
+                *c >= row.visual.char_start && *c <= row.visual.char_start + row.visual.char_len
+            })
+            .collect();
+        let col = stops
+            .into_iter()
+            .min_by(|a, b| {
+                (row.positions[*a - row.visual.char_start] - x)
+                    .abs()
+                    .total_cmp(&(row.positions[*b - row.visual.char_start] - x).abs())
+            })
+            .unwrap_or(row.visual.char_start);
+        Some((row.index, row.visual.physical_line_idx, col))
+    }
+
+    /// Navigation uses the rendered source map, so an arrow skips a whole Markdown
+    /// delimiter and vertical movement follows actual proportional-font wrapping.
+    pub(super) fn live_key(&mut self, key: &str, shift: bool, window: &Window) -> bool {
+        if !self.is_live_markdown() {
+            return false;
+        }
+        let (line, col) = self.state.editor.cursor();
+        let Some(projected) = self.live_editor.lines.get(line).cloned() else {
+            return false;
+        };
+        let stops = projected.stops();
+        let count = self.state.editor.lines.len();
+        let mut target = None;
+        match key {
+            "backspace" | "delete" if self.state.editor.selection().is_some() => {
+                return self.live_delete_selection()
+            }
+            "left" => {
+                if !shift {
+                    if let Some((a, _)) = self.state.editor.selection() {
+                        target = Some(self.state.editor.position_for_offset(a));
+                    }
+                }
+                if target.is_none() {
+                    target = stops
+                        .iter()
+                        .rev()
+                        .find(|c| **c < col)
+                        .map(|c| (line, *c))
+                        .or_else(|| {
+                            (line > 0).then(|| (line - 1, self.state.editor.line_len(line - 1)))
+                        });
+                }
+            }
+            "right" => {
+                if !shift {
+                    if let Some((_, b)) = self.state.editor.selection() {
+                        target = Some(self.state.editor.position_for_offset(b));
+                    }
+                }
+                if target.is_none() {
+                    target = stops
+                        .iter()
+                        .find(|c| **c > col)
+                        .map(|c| (line, *c))
+                        .or_else(|| {
+                            (line + 1 < count).then(|| {
+                                (
+                                    line + 1,
+                                    self.live_line(line + 1).map_or(0, LiveLine::content_start),
+                                )
+                            })
+                        });
+                }
+            }
+            "home" => target = Some((line, projected.content_start())),
+            "end" => target = Some((line, projected.len)),
+            "up" | "down" => {
+                let rows = self.source_rows.lock().unwrap();
+                if let Some(row) = rows.iter().find(|r| {
+                    r.visual.physical_line_idx == line
+                        && col >= r.visual.char_start
+                        && col <= r.visual.char_start + r.visual.char_len
+                }) {
+                    let x = row.bounds.left()
+                        + px(row.positions
+                            [(col - row.visual.char_start).min(row.positions.len() - 1)]);
+                    let y = if key == "up" {
+                        row.bounds.top() - px(2.)
+                    } else {
+                        row.bounds.bottom() + px(2.)
+                    };
+                    drop(rows);
+                    target = self
+                        .live_hit(point(x, y))
+                        .map(|(_, l, c)| (l, c))
+                        .filter(|p| *p != (line, col));
+                }
+                if target.is_none() {
+                    let mut next = if key == "up" {
+                        line.saturating_sub(1)
+                    } else {
+                        (line + 1).min(count - 1)
+                    };
+                    if self
+                        .live_line(next)
+                        .is_some_and(|l| l.kind == LineKind::TableSeparator)
+                    {
+                        next = if key == "up" {
+                            next.saturating_sub(1)
+                        } else {
+                            (next + 1).min(count - 1)
+                        };
+                    }
+                    target = Some((next, col.min(self.state.editor.line_len(next))));
+                }
+            }
+            "backspace" | "delete" if self.state.editor.selection().is_none() => {
+                let glyph = if key == "backspace" {
+                    projected.glyphs.iter().rev().find(|g| g.source.end <= col)
+                } else {
+                    projected.glyphs.iter().find(|g| g.source.start >= col)
+                };
+                if let Some(glyph) = glyph {
+                    let offset = self.state.editor.offset_for_position((line, 0));
+                    let mut range = glyph.source.clone();
+                    if !matches!(projected.kind, LineKind::Code | LineKind::Fence) {
+                        range = empty_inline_range(&self.state.editor.lines[line], range);
+                    }
+                    let _ = self.state.editor.replace_ranges(
+                        &[offset + range.start..offset + range.end],
+                        &[String::new()],
+                    );
+                    return true;
+                }
+                if key == "backspace" && col > 0 && col <= projected.content_start() {
+                    let offset = self.state.editor.offset_for_position((line, 0));
+                    let _ = self
+                        .state
+                        .editor
+                        .replace_ranges(&[offset..offset + col], &[String::new()]);
+                    return true;
+                }
+                return false;
+            }
+            "enter"
+                if self.state.editor.selection().is_none()
+                    && !matches!(projected.kind, LineKind::Code | LineKind::Fence) =>
+            {
+                let raw = &self.state.editor.lines[line];
+                let indent: String = raw
+                    .chars()
+                    .take_while(|c| *c == ' ' || *c == '\t')
+                    .collect();
+                let trimmed = raw.trim_start();
+                let prefix = if projected.task.is_some() {
+                    Some(format!("{indent}- [ ] "))
+                } else if projected.bullet.as_deref() == Some("•") {
+                    Some(format!(
+                        "{indent}{} ",
+                        trimmed.chars().next().unwrap_or('-')
+                    ))
+                } else if let Some(n) = projected
+                    .bullet
+                    .as_ref()
+                    .and_then(|s| s.trim_end_matches('.').parse::<u64>().ok())
+                {
+                    Some(format!("{indent}{}. ", n.saturating_add(1)))
+                } else if projected.quote {
+                    Some(format!("{indent}> "))
+                } else {
+                    None
+                };
+                if let Some(prefix) = prefix {
+                    if projected.glyphs.is_empty() {
+                        let offset = self.state.editor.offset_for_position((line, 0));
+                        let _ = self
+                            .state
+                            .editor
+                            .replace_ranges(&[offset..offset + projected.len], &[String::new()]);
+                    } else {
+                        let eol = if raw.ends_with('\r') { "\r\n" } else { "\n" };
+                        self.state.editor.insert_text(&format!("{eol}{prefix}"));
+                    }
+                    return true;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+        if let Some((l, c)) = target {
+            if shift {
+                self.state.editor.select_to(l, c, true);
+            } else {
+                self.state.editor.set_cursor(l, c);
+            }
+            self.live_editor.reveal = true;
+        }
+        let _ = window;
+        true
+    }
+
+    pub(super) fn render_live_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.state.theme.clone();
+        let font_size = self.state.preferences.font_size;
+        let line_height = zmark_core::config::Preferences::sanitize_line_height(
+            self.state.preferences.line_height,
+        );
+        let pane_width = self.editor_content_bounds.map_or_else(
+            || {
+                f32::from(window.viewport_size().width)
+                    - if self.state.drawer_open {
+                        self.state.preferences.drawer_width
+                    } else {
+                        0.
+                    }
+            },
+            |b| f32::from(b.size.width),
+        );
+        let width = (pane_width - 80.)
+            .min(self.state.preferences.max_column_width)
+            .max(80.);
+        let left = ((pane_width - width) * 0.5).max(16.);
+        let display = self.source_display_lines();
+        self.live_editor.update(
+            display,
+            self.state.active.clone(),
+            self.state.editor.revision,
+            width,
+            font_size,
+            line_height,
+            &theme,
+        );
+        if self.source_composition.is_none() && self.state.editor.selection().is_none() {
+            let (line, col) = self.state.editor.cursor();
+            if let Some(stops) = self.live_line(line).map(LiveLine::stops) {
+                if stops.binary_search(&col).is_err() {
+                    if let Some(next) = stops.into_iter().find(|c| *c >= col) {
+                        self.state.editor.set_cursor(line, next);
+                    }
+                }
+            }
+        }
+        let cursor = self.source_display_cursor();
+        let identity = (self.state.editor.revision, cursor.0, cursor.1);
+        let reveal = self.live_editor.reveal
+            || self
+                .live_editor
+                .last_cursor
+                .is_some_and(|old| old != identity);
+        self.live_editor.last_cursor = Some(identity);
+        self.live_editor.reveal = false;
+        let scroll = self.live_editor.scroll.clone();
+        let viewport = self
+            .editor_content_bounds
+            .map_or(700., |b| f32::from(b.size.height));
+        let offset = (-f32::from(scroll.offset().y)).max(0.);
+        let first = self
+            .live_editor
+            .tops
+            .partition_point(|y| *y < (offset - 200.).max(0.))
+            .saturating_sub(1);
+        let last = self
+            .live_editor
+            .tops
+            .partition_point(|y| *y < offset + viewport + 200.)
+            .min(self.live_editor.lines.len());
+        let anchor_before = self
+            .live_editor
+            .tops
+            .get(first)
+            .copied()
+            .unwrap_or(PAGE_TOP);
+        for index in first..last {
+            self.live_editor
+                .ensure_layout(index, width, font_size, line_height, &theme, window);
+        }
+        if reveal && cursor.0 < self.live_editor.lines.len() {
+            self.live_editor
+                .ensure_layout(cursor.0, width, font_size, line_height, &theme, window);
+        }
+        self.live_editor.rebuild_tops();
+        let anchor_after = self
+            .live_editor
+            .tops
+            .get(first)
+            .copied()
+            .unwrap_or(PAGE_TOP);
+        if (anchor_before - anchor_after).abs() > 0.5 {
+            scroll.set_offset(point(
+                px(0.),
+                scroll.offset().y - px(anchor_after - anchor_before),
+            ));
+        }
+        if reveal {
+            if let Some(top) = self.live_editor.tops.get(cursor.0) {
+                let row_y = self
+                    .live_editor
+                    .lines
+                    .get(cursor.0)
+                    .and_then(|l| self.live_editor.layouts.get(&line_id(l)))
+                    .and_then(|l| {
+                        l.rows
+                            .iter()
+                            .find(|r| cursor.1 >= r.source.start && cursor.1 <= r.source.end)
+                    })
+                    .map_or(0., |r| r.y);
+                let y = top + row_y;
+                if y < offset + 12. {
+                    scroll.set_offset(point(px(0.), px(-(y - 12.).max(0.))));
+                } else if y + font_size * 2. > offset + viewport - 20. {
+                    scroll.set_offset(point(
+                        px(0.),
+                        px(-(y + font_size * 2. + 20. - viewport).max(0.)),
+                    ));
+                }
+            }
+        }
+        let offset = (-f32::from(scroll.offset().y)).max(0.);
+        let first = self
+            .live_editor
+            .tops
+            .partition_point(|y| *y < (offset - 100.).max(0.))
+            .saturating_sub(1);
+        let last = self
+            .live_editor
+            .tops
+            .partition_point(|y| *y < offset + viewport + 100.)
+            .min(self.live_editor.lines.len());
+        let selection = Arc::new(self.source_display_selection_ranges());
+        let marked = self.source_marked_range();
+        let view = cx.entity().clone();
+        let mut elements = Vec::new();
+        for index in first..last {
+            let layout = self.live_editor.ensure_layout(
+                index,
+                width,
+                font_size,
+                line_height,
+                &theme,
+                window,
+            );
+            let line = self.live_editor.lines[index].clone();
+            let top = self.live_editor.tops[index];
+            let offset = self.live_editor.offsets[index];
+            let mut block = div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(layout.height))
+                .when(matches!(line.kind, LineKind::Code | LineKind::Fence), |d| {
+                    d.bg(theme.code_bg)
+                })
+                .when(line.quote, |d| {
+                    d.border_l_2().border_color(theme.text_muted)
+                })
+                .when(
+                    matches!(line.kind, LineKind::Table { .. } | LineKind::TableSeparator),
+                    |d| d.border_b_1().border_color(theme.border),
+                )
+                .when(matches!(line.kind, LineKind::Table { header: true }), |d| {
+                    d.bg(theme.bg)
+                });
+            if line.kind == LineKind::Rule {
+                block = block.child(
+                    div()
+                        .absolute()
+                        .top(px(13.))
+                        .w_full()
+                        .h(px(1.))
+                        .bg(theme.border),
+                );
+            }
+            if let Some(bullet) = &line.bullet {
+                block = block.child(
+                    div()
+                        .absolute()
+                        .left(px(line.indent as f32 * 16.))
+                        .top(px(2.))
+                        .text_size(px(font_size))
+                        .line_height(relative(line_height))
+                        .text_color(theme.text_primary)
+                        .child(bullet.clone()),
+                );
+            }
+            if let Some((range, checked)) = &line.task {
+                let (range, checked) = (range.clone(), *checked);
+                block = block.child(
+                    div()
+                        .id(("live_task", index))
+                        .absolute()
+                        .left(px(line.indent as f32 * 16.))
+                        .top(px(6.))
+                        .size(px(16.))
+                        .rounded(px(3.))
+                        .border_1()
+                        .border_color(theme.text_muted)
+                        .cursor_pointer()
+                        .when(checked, |d| {
+                            d.bg(theme.accent).child(
+                                svg()
+                                    .path("icons/check.svg")
+                                    .size(px(14.))
+                                    .text_color(white()),
+                            )
+                        })
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let revision = this.state.editor.revision;
+                                let cursor = this.state.editor.cursor();
+                                let selection = this.state.editor.selection();
+                                let reversed = this.state.editor.selection_reversed();
+                                let value = if checked { "[ ]" } else { "[x]" };
+                                let _ = this.state.editor.replace_ranges(
+                                    &[offset + range.start..offset + range.end],
+                                    &[value.to_string()],
+                                );
+                                if let Some((a, b)) = selection {
+                                    this.state.editor.set_selection_offsets(a, b, reversed);
+                                } else {
+                                    this.state.editor.set_cursor(cursor.0, cursor.1);
+                                }
+                                this.source_changed(revision, window, cx);
+                            }),
+                        ),
+                );
+            }
+            for (sub, row) in layout.rows.iter().enumerate() {
+                let row = row.clone();
+                let registry = self.source_rows.clone();
+                let geometry = row.clone();
+                let selected = selection.clone();
+                let marked = marked.clone();
+                let paint_theme = theme.clone();
+                let source_len = row.source.len();
+                let base = offset + row.source.start;
+                let geometry_index = index.saturating_mul(65536) + sub;
+                let paint = canvas(
+                    move |bounds, _, _| {
+                        registry.lock().unwrap().push(SourceRow {
+                            bounds,
+                            index: geometry_index,
+                            positions: geometry.positions.clone(),
+                            visual: VisualLine {
+                                physical_line_idx: index,
+                                subline_idx: sub,
+                                char_start: geometry.source.start,
+                                char_len: source_len,
+                                is_first: sub == 0,
+                            },
+                            offset: base,
+                            tokens: Vec::new(),
+                        });
+                    },
+                    move |bounds, _, window, cx| {
+                        for selected in selected.iter() {
+                            let a = selected.start.max(base);
+                            let b = selected.end.min(base + source_len);
+                            if a < b {
+                                let x0 = row.positions[a - base];
+                                let x1 = row.positions[b - base];
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        bounds.origin + point(px(x0), px(0.)),
+                                        size(px((x1 - x0).max(2.)), px(row.height)),
+                                    ),
+                                    paint_theme.selection_bg(),
+                                ));
+                            }
+                        }
+                        let _ = row.shaped.paint(
+                            bounds.origin,
+                            px(row.height),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        if let Some(mark) = &marked {
+                            let a = mark.start.max(base);
+                            let b = mark.end.min(base + source_len);
+                            if a < b {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        bounds.origin
+                                            + point(
+                                                px(row.positions[a - base]),
+                                                px(row.height - 2.),
+                                            ),
+                                        size(
+                                            px((row.positions[b - base] - row.positions[a - base])
+                                                .max(2.)),
+                                            px(1.),
+                                        ),
+                                    ),
+                                    paint_theme.text_primary,
+                                ));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .left(px(geometry_x(layout.as_ref(), sub)))
+                .top(px(layout.rows[sub].y))
+                .w(px(layout.rows[sub].width))
+                .h(px(layout.rows[sub].height));
+                block = block.child(paint);
+            }
+            for (image_index, url) in line.images.iter().enumerate() {
+                let state = self.local_images.lock().unwrap().request(url);
+                let top = layout.height - (line.images.len() - image_index) as f32 * 240.;
+                let content = match state {
+                    ImageState::Ready(image) => {
+                        let image_copy = image.clone();
+                        div()
+                            .w_full()
+                            .h_full()
+                            .child(
+                                img(image.image_source())
+                                    .w_full()
+                                    .h_full()
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    if event.click_count == 2 {
+                                        cx.stop_propagation();
+                                        this.open_image_lightbox(
+                                            image_copy.path().to_path_buf(),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .into_any_element()
+                    }
+                    ImageState::Failed(message) => div()
+                        .p_4()
+                        .text_color(theme.text_muted)
+                        .text_size(px(12.))
+                        .child(message)
+                        .into_any_element(),
+                    ImageState::RecoveryCandidates(_) => div()
+                        .p_4()
+                        .text_color(theme.text_muted)
+                        .child(format!("Image: {url}"))
+                        .into_any_element(),
+                    ImageState::Waiting => div()
+                        .p_4()
+                        .text_color(theme.text_muted)
+                        .child("…")
+                        .into_any_element(),
+                };
+                block = block.child(
+                    div()
+                        .absolute()
+                        .top(px(top))
+                        .left_0()
+                        .w_full()
+                        .h(px(232.))
+                        .overflow_hidden()
+                        .child(content),
+                );
+            }
+            if let Some(code) = &line.diagram {
+                let lightbox = view.clone();
+                let open: crate::views::preview::OnOpenLightboxCallback =
+                    Arc::new(move |path, hash, _natural_size, window, cx| {
+                        lightbox.update(cx, |this, cx| {
+                            this.open_lightbox(path, hash, window, cx);
+                            cx.notify();
+                        });
+                    });
+                block = block.child(
+                    div()
+                        .id(("live_diagram", index))
+                        .absolute()
+                        .top(px(layout.height - 240.))
+                        .left_0()
+                        .w_full()
+                        .h(px(232.))
+                        .overflow_y_scroll()
+                        .child(crate::views::preview::render_mermaid_diagram(
+                            code,
+                            &theme,
+                            self.state.strings,
+                            font_size,
+                            Some(&open),
+                            width,
+                        )),
+                );
+            }
+            if line.kind == LineKind::Toc {
+                let entries: Vec<_> = self
+                    .live_editor
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(line, p)| {
+                        if let LineKind::Heading(level) = p.kind {
+                            Some((
+                                line,
+                                level,
+                                p.glyphs.iter().map(|g| g.text.as_str()).collect::<String>(),
+                                p.content_start(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                block = block.child(
+                    div()
+                        .id(("live_toc", index))
+                        .absolute()
+                        .top(px(layout.height - 240.))
+                        .left_0()
+                        .w_full()
+                        .h(px(232.))
+                        .overflow_y_scroll()
+                        .children(entries.into_iter().map(|(line, level, text, col)| {
+                            div()
+                                .id(("live_toc_heading", line))
+                                .py_1()
+                                .pl(px((level.saturating_sub(1)) as f32 * 14.))
+                                .text_size(px(font_size * 0.9))
+                                .text_color(theme.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(theme.accent))
+                                .child(text)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.state.editor.set_cursor(line, col);
+                                        this.live_editor.reveal = true;
+                                        cx.notify();
+                                    }),
+                                )
+                        })),
+                );
+            }
+            elements.push(block.into_any_element());
+        }
+        self.live_editor.rebuild_tops();
+        let total = self.live_editor.tops.last().copied().unwrap_or(PAGE_TOP) + PAGE_BOTTOM;
+        let caret = self.live_editor.caret.clone();
+        let input_view = view.clone();
+        let reduce_motion = self.state.preferences.reduce_motion;
+        let observed_scroll = scroll.offset();
+        let scroll_watch = scroll.clone();
+        div()
+            .size_full()
+            .relative()
+            .overflow_hidden()
+            .bg(theme.surface)
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event, window, cx| this.source_mouse_down(event, window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event, window, cx| this.source_mouse_down(event, window, cx)),
+            )
+            .child(
+                div()
+                    .id("live_markdown_scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                    .child(div().relative().w_full().h(px(total)).children(elements)),
+            )
+            .child(Self::render_overlay_scrollbar(
+                "live_scrollbar",
+                "live_scrollbar",
+                &scroll,
+            ))
+            .child(
+                canvas(
+                    move |bounds, _, cx| {
+                        view.update(cx, |this, cx| {
+                            let resized = this
+                                .editor_content_bounds
+                                .is_none_or(|old| old.size != bounds.size);
+                            this.editor_content_bounds = Some(bounds);
+                            this.preview_content_bounds = None;
+                            if resized || scroll_watch.offset() != observed_scroll {
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |bounds, _, window, cx| {
+                        let source = input_view.read(cx);
+                        let focus = source.focus_handle.clone();
+                        let accepts = source.source_accepts_input(window, cx);
+                        if accepts {
+                            window.handle_input(
+                                &focus,
+                                ElementInputHandler::new(bounds, input_view.clone()),
+                                cx,
+                            );
+                        }
+                        if accepts
+                            && window.is_window_active()
+                            && selection.iter().all(Range::is_empty)
+                        {
+                            let rows = source.source_rows.lock().unwrap();
+                            let target = rows
+                                .iter()
+                                .rev()
+                                .find(|r| {
+                                    r.visual.physical_line_idx == cursor.0
+                                        && cursor.1 >= r.visual.char_start
+                                        && cursor.1 <= r.visual.char_start + r.visual.char_len
+                                })
+                                .map(|r| {
+                                    let height = (f32::from(r.bounds.size.height) / line_height
+                                        * 1.12)
+                                        .min(f32::from(r.bounds.size.height));
+                                    Bounds::new(
+                                        point(
+                                            r.bounds.left()
+                                                + px(r.positions[(cursor.1 - r.visual.char_start)
+                                                    .min(r.positions.len() - 1)]),
+                                            r.bounds.top()
+                                                + (r.bounds.size.height - px(height)) * 0.5,
+                                        ),
+                                        size(px(2.), px(height)),
+                                    )
+                                });
+                            if let Some(target) = target.filter(|t| {
+                                t.top() >= bounds.top() && t.bottom() <= bounds.bottom()
+                            }) {
+                                paint_caret(
+                                    &mut caret.lock().unwrap(),
+                                    target,
+                                    identity,
+                                    reduce_motion,
+                                    theme.text_primary,
+                                    window,
+                                );
+                            }
+                        } else {
+                            *caret.lock().unwrap() = Caret::default();
+                        }
+                        input_view.update(cx, |this, cx| this.source_after_paint(window, cx));
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
+fn empty_inline_range(raw: &str, mut range: Range<usize>) -> Range<usize> {
+    let chars: Vec<char> = raw.chars().collect();
+    // Removing the last visible character also removes its now-empty wrapper in
+    // the same undo transaction (e.g. **a** -> empty, not a Markdown rule).
+    loop {
+        let mut expanded = false;
+        for marker in ["**", "__", "~~", "`", "*", "_"] {
+            let m: Vec<char> = marker.chars().collect();
+            if range.start >= m.len()
+                && range.end + m.len() <= chars.len()
+                && chars[range.start - m.len()..range.start] == m
+                && chars[range.end..range.end + m.len()] == m
+            {
+                range = range.start - m.len()..range.end + m.len();
+                expanded = true;
+                break;
+            }
+        }
+        if !expanded {
+            return range;
+        }
+    }
+}
+
+fn geometry_x(layout: &Layout, sub: usize) -> f32 {
+    layout.rows[sub].x
+}
+
+fn paint_caret(
+    caret: &mut Caret,
+    target: Bounds<Pixels>,
+    identity: (usize, usize, usize),
+    reduced: bool,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let now = Instant::now();
+    if caret.identity != Some(identity) {
+        caret.activity = Some(now);
+        caret.from = caret.current.or(Some(target));
+        caret.started = Some(now);
+        caret.identity = Some(identity);
+    } else if caret.target.is_some_and(|old| old != target) {
+        // Scroll and resize move text and caret together; never glide behind them.
+        caret.from = Some(target);
+        caret.started = Some(now);
+    }
+    caret.target = Some(target);
+    let from = caret.from.unwrap_or(target);
+    let elapsed = caret
+        .started
+        .map_or(1., |t| now.duration_since(t).as_secs_f32() / 0.18)
+        .min(1.);
+    let snap = reduced || f32::from(target.origin.y - from.origin.y).abs() > 500.;
+    let t = if snap { 1. } else { ease_out_quint()(elapsed) };
+    let actual = Bounds::new(
+        from.origin + (target.origin - from.origin) * t,
+        size(
+            px(2.),
+            from.size.height + (target.size.height - from.size.height) * t,
+        ),
+    );
+    caret.current = Some(actual);
+    let age = caret
+        .activity
+        .map_or(0., |t| now.duration_since(t).as_secs_f32());
+    let opacity = if reduced || age < 0.4 {
+        1.
+    } else {
+        0.55 + 0.45 * ((age - 0.4) * std::f32::consts::PI).cos()
+    };
+    window.paint_quad(fill(actual, color.opacity(opacity)));
+    if !reduced {
+        window.request_animation_frame();
+    }
+}

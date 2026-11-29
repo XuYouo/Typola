@@ -25,7 +25,7 @@
 **ZMark** is an offline-first desktop Markdown and source-text workspace engineered for speed, typography clarity, and visual architecture notes—without Electron memory overhead or cloud lock-in.
 
 - **GPU-Native Desktop UI**: Built on Rust and **GPUI**, keeping startup instant and scrolling crisp across long technical specs, code listings, and nested diagrams.
-- **Block-Aligned Split Editing**: Edit Markdown in **Source**, **Split**, or **Preview** modes with smooth synchronized scrolling between your editor cursor/viewport and rendered blocks.
+- **Live Markdown Editing**: Write directly in the rendered document. Headings, emphasis, links, lists and tables update while typing, with native text input, undo and local Markdown saving.
 - **Built-in Mermaid & HiDPI Lightbox**: Render `flowchart` / Mermaid diagrams locally to crisp SVGs and click any diagram or local image to inspect it in a zoomable lightbox.
 - **Your Folders, Your Rules**: Manage multiple local folder roots, external files, and unsaved drafts side by side—all files stay directly on your disk.
 
@@ -35,12 +35,12 @@
 
 | Area | Capabilities |
 | --- | --- |
-| **Writing & Sync Scroll** | Instant switching between **Source**, **Split**, and **Preview** modes, with optional click-to-edit blocks in the preview and an optional tab bar (both off by default, under **Settings → Editor & Save**); block-aligned smooth synchronized scrolling; drag & drop `.md` files, folders, and local images directly into the window; auto-save on idle or window blur for files with a saved path; drafts choose a destination on their first manual save; a plain launch reopens last session's files, and files opened from Finder go straight to the editor. |
-| **Markdown & Code Engine** | GitHub-style adaptive tables, clickable inline `[toc]` outline cards, `<br>` / `<br/>` line breaks, interactive task lists (`- [ ]` / `- [x]`), nested lists, blockquotes, horizontal rules, multi-language fenced code syntax highlighting with one-click copy, and source mode editing for Rust, Python, TypeScript/JS, C/C++, Java, Go, JSON, YAML, TOML, HTML/CSS, shell scripts, and plain text. |
-| **Mermaid & Local Media** | Native local `rusty-mermaid` SVG rendering with UTF-8/CJK label support; local PNG/JPEG/GIF/WebP/SVG previews (relative to document, absolute path, or built-in `zmark-asset://` vector illustrations); click any diagram or image to zoom and pan in the HiDPI Lightbox. |
+| **Live Writing** | One editable Markdown canvas replaces Source / Split / Preview. Incrementally cached source projections and visible-line text layout keep caret animation separate from parsing. Optional tab bar, drag-and-drop files and images, auto-save, session restoration and native IME input remain available. |
+| **Markdown & Code Engine** | Rendered headings, nested emphasis, links, lists, quotes, task checkboxes, editable tables (Tab / Shift+Tab between cells), `[toc]`, `<br>`, code blocks and syntax colors. Non-Markdown files retain the text editor. Copy preserves the selected Markdown. |
+| **Mermaid & Local Media** | Native local `rusty-mermaid` SVG rendering with UTF-8/CJK label support; local PNG/JPEG/GIF/WebP/SVG previews (relative to document, absolute path, or built-in `zmark-asset://` vector illustrations); double-click an image or click a diagram to zoom and pan in the HiDPI Lightbox. |
 | **Workspace & Navigation** | Multi-root folder tree, loose external files, and scratch drafts; fast filename filtering (`Files`) and one-click toggle to document heading tree (`Outline`); Shift / Cmd / Ctrl multi-select, batch hide with 5-second undo, Move to Trash, inline double-click rename, pinning files and folders to the top of their folder, a drag-resizable sidebar edge, and in-document highlighted Find (`Cmd+F` / `Ctrl+F`). |
-| **Themes & Typography** | Light, Dark, and System appearance modes; **7 curated palettes** (*Claude Warm*, *macOS Native*, *Tokyo Night*, *Nord*, *GitHub Light*, *Solarized*, *One Dark*) plus a **Custom Theme Editor** with separate light/dark color pickers for UI and syntax tokens; separate body and code fonts picked from installed families, font size, a reading column width you can drag from its edges in Preview, line height, Tab size, line numbers, and Reduced Motion. |
-| **Rebindable Shortcuts & Welcome** | **17 customizable shortcuts** with live keystroke recording, `Backspace` unbinding, and conflict detection/replacement in **Settings → Shortcuts**; a named welcome showcase document (`Welcome to ZMark.md`) with interactive `[toc]` navigation and vector SVG illustrations, shown until you close it and restorable from **Settings → About**. |
+| **Themes & Typography** | Light, Dark and System appearance; **Notion** joins the existing palettes and Custom Theme Editor. Proportional body text, scaled headings, separate code font, adjustable reading width, font size and line height. The 2px caret glides over 180ms and breathes over 2 seconds; Reduced Motion makes it static. Select **Settings → Appearance → Notion**. |
+| **Rebindable Shortcuts & Welcome** | **14 customizable shortcuts** with live keystroke recording, `Backspace` unbinding, and conflict detection/replacement in **Settings → Shortcuts**; a named welcome showcase document (`Welcome to ZMark.md`) with interactive `[toc]` navigation and vector SVG illustrations, shown until you close it and restorable from **Settings → About**. |
 | **i18n & Export** | **10 UI languages** (`Auto`, English, 简体中文, 繁體中文, 日本語, 한국어, Français, Deutsch, Español, Русский, Português) and standalone HTML export (`Cmd+Shift+E` / `Ctrl+Shift+E`). |
 
 ---
@@ -61,7 +61,7 @@ flowchart LR
     Syntax --> App
     Mermaid --> App
     Config --> App
-    App --> Views["Source · Split · Preview · Sidebar & Outline · Lightbox · Settings"]
+    App --> Views["Live Markdown · Text Editor · Sidebar & Outline · Lightbox · Settings"]
 ```
 
 | Layer | Technology | Role in ZMark |
@@ -119,7 +119,7 @@ Every shortcut below can be inspected and rebound interactively in **Settings �
 | Save document | `Cmd+S` | `Ctrl+S` |
 | Close active document | `Cmd+W` | `Ctrl+W` |
 | Export standalone HTML | `Cmd+Shift+E` | `Ctrl+Shift+E` |
-| Source / Split / Preview view | `Cmd+1` / `Cmd+2` / `Cmd+3` | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` |
+
 | Toggle sidebar drawer | `Cmd+Shift+B` | `Ctrl+Shift+B` |
 | Switch Files ↔ Outline tab | `Cmd+Shift+O` | `Ctrl+Shift+O` |
 | Undo sidebar removal (within 5s) | `Cmd+Option+Z` | `Ctrl+Alt+Z` |
@@ -175,3 +175,5 @@ Third-party components keep their own licenses: the UI icons come from [Lucide](
 ## Friends
 
 - [LINUX DO](https://linux.do/): a sincere, friendly and professional tech community
+
+Live editor design and reference source commits: [ADR 0042](docs/adr/0042-live-markdown-editor.md).

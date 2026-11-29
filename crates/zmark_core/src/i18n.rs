@@ -318,6 +318,7 @@ pub fn localize_shortcut_action(
 
 pub fn localize_palette_name<'a>(id: &'a str, strings: &'a I18nStrings) -> &'a str {
     match id {
+        "notion" => "Notion",
         "default" | "miaoyan" => strings.palette_default,
         "claude" => strings.palette_claude,
         "macos" => strings.palette_macos,

@@ -98,6 +98,7 @@ pub struct PaletteDescriptor {
 }
 
 pub const ALL_PALETTES: &[PaletteDescriptor] = &[
+    PaletteDescriptor { id: "notion", name: "Notion", preview_color: Hsla { h: 200.0 / 360.0, s: 0.7, l: 0.5, a: 1.0 } },
     PaletteDescriptor { id: "default", name: "Default", preview_color: Hsla { h: 12.0 / 360.0, s: 0.70, l: 0.52, a: 1.0 } },
     PaletteDescriptor { id: "claude", name: "Claude Warm", preview_color: Hsla { h: 35.0 / 360.0, s: 0.9, l: 0.5, a: 1.0 } },
     PaletteDescriptor { id: "macos", name: "macOS Vibrant", preview_color: Hsla { h: 211.0 / 360.0, s: 1.0, l: 0.45, a: 1.0 } },
@@ -394,6 +395,7 @@ impl ThemeColors {
 
     pub fn resolve(palette_id: &str, is_dark: bool) -> Self {
         match palette_id {
+            "notion" => Self::notion(is_dark),
             "default" | "miaoyan" => Self::default_palette(is_dark),
             "claude" => Self::claude_warm(is_dark),
             "macos" => Self::macos(is_dark),
@@ -410,6 +412,33 @@ impl ThemeColors {
             }
             _ => Self::default_palette(is_dark),
         }
+    }
+
+    /// Neutral paper, warm charcoal and a restrained blue accent inspired by
+    /// royc01/notion-theme. Uses the same semantic roles as every other palette.
+    pub fn notion(is_dark: bool) -> Self {
+        let mut theme = Self::default_palette(is_dark);
+        theme.id = "notion";
+        theme.name = "Notion";
+        let colors = if is_dark {
+            [0x202020, 0x191919, 0x373737, 0xe6e6e5, 0x9b9b9b, 0x529cca, 0x252525]
+        } else {
+            [0xf7f7f5, 0xffffff, 0xe9e9e7, 0x37352f, 0x787774, 0x2383e2, 0xf7f6f3]
+        };
+        theme.bg = rgb(colors[0]).into();
+        theme.surface = rgb(colors[1]).into();
+        theme.border = rgb(colors[2]).into();
+        theme.text_primary = rgb(colors[3]).into();
+        theme.text_muted = rgb(colors[4]).into();
+        theme.accent = rgb(colors[5]).into();
+        theme.code_bg = rgb(colors[6]).into();
+        theme.syntax_heading = theme.text_primary;
+        theme.syntax_emphasis = theme.text_primary;
+        theme.syntax_code = theme.text_primary;
+        theme.syntax_inline_code = rgb(if is_dark { 0xeb5757 } else { 0xd44c47 }).into();
+        theme.syntax_link = theme.accent;
+        theme.syntax_bullet = theme.text_primary;
+        theme
     }
 
     pub fn default_palette(is_dark: bool) -> Self {

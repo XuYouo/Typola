@@ -111,6 +111,7 @@ pub fn sync_key_bindings(preferences: &Preferences, cx: &mut App) {
     let mut primary_taken: Vec<Keystroke> = Vec::new();
 
     for action in ShortcutActionId::ALL {
+        if matches!(action, ShortcutActionId::ToggleSourceMode | ShortcutActionId::ToggleSplitMode | ShortcutActionId::TogglePreviewMode) { continue; }
         let spec = preferences.shortcut_spec(action);
         if let Some(ks) = parse_shortcut_spec(spec, os) {
             primary_taken.push(ks);

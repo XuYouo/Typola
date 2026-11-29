@@ -2,7 +2,7 @@
 
 ![ZMark Geteilter Echtzeit-Arbeitsbereich](zmark-asset://welcome/hero.svg)
 
-> Ein schneller, nativer lokaler Markdown-Editor und Lese-Arbeitsbereich auf Basis von **Rust + GPUI**.<br/>Bearbeiten Sie beliebigen Markdown-Text links und erleben Sie die blockgenau synchronisierte Vorschau rechts.
+> Ein schneller, nativer lokaler Markdown-Editor und Lese-Arbeitsbereich auf Basis von **Rust + GPUI**.<br/>Bearbeiten Sie das formatierte Dokument direkt; Markdown wird während der Eingabe aktualisiert.
 
 [toc]
 
@@ -11,10 +11,10 @@
 ## 1. Was ZMark alles kann
 
 1. **Dateien & Entwürfe verwalten**: Öffnen Sie mit `Cmd+O` lokale `.md`-Dateien, erstellen Sie mit `Cmd+N` Entwürfe oder **ziehen Sie Dateien, Ordner und Bilder per Drag & Drop** direkt ins Fenster.
-2. **Drei Ansichtsmodi**: Wechseln Sie blitzschnell zwischen **Quelltext** (`Cmd+1`), **Geteilt** (`Cmd+2`) und **Vorschau** (`Cmd+3`) mit weichem Synchronscrollen.
+2. **Live-Bearbeitung: Überschriften, Listen und formatierten Text direkt bearbeiten.**
 3. **Seitenleiste & Klickbares Inhaltsverzeichnis**: `Cmd+Shift+B` öffnet die Seitenleiste, `Cmd+Shift+O` wechselt zwischen **Dateien** und **Gliederung** — und `[toc]` rendert direkt eine kompakte Sprungliste im Text.
 4. **Speichern, Umbenennen & HTML-Export**: `Cmd+S` speichert, ein **Doppelklick auf den Titel** benennt um und `Cmd+Shift+E` exportiert eigenständiges HTML.
-5. **7 Farbpaletten & freie Tastenkürzel**: `Cmd+,` öffnet die Einstellungen mit 19 Farbwerten und **17 per Klick neu aufnehmbaren Tastenkürzeln**.
+5. **8 Farbpaletten & freie Tastenkürzel**: `Cmd+,` öffnet die Einstellungen mit 19 Farbwerten und **18 per Klick neu aufnehmbaren Tastenkürzeln**.
 6. **Vektor-SVG & HiDPI-Leuchtkasten**: Klicken Sie auf lokale Bilder, Vektorgrafiken oder Mermaid-Diagramme, um sie im Leuchtkasten stufenlos zu zoomen.
 
 ---
@@ -24,12 +24,12 @@
 Probieren Sie jeden Punkt aus und ändern Sie danach `[ ]` links im Quelltext zu `[x]`:
 
 - [ ] **Getrennte Schriften für Text und Code**: Öffnen Sie mit `Cmd+,` die Einstellungen und wählen Sie unter **Erscheinungsbild → Schriften** eine **Textschrift** und eine **Codeschrift**. Die Listen durchsuchen die installierten Schriften. Die Textschrift gilt auch für die Oberfläche.
-- [ ] **Lesebreite ziehen**: Wechseln Sie mit `Cmd+3` in die Vorschau und ziehen Sie einen Rand der Textspalte. Ein Doppelklick auf den Rand stellt die Standardbreite wieder her. Unter **Editor & Speichern → Spaltenbreite** gibt es auch Voreinstellungen.
+- [ ] Lesebreite: in Einstellungen → Editor und Speichern wählen.
 - [ ] **Seitenleiste verbreitern**: Blenden Sie sie mit `Cmd+Shift+B` ein und ziehen Sie den rechten Rand. Ein Doppelklick stellt die Standardbreite wieder her.
 - [ ] **Häufige Dateien anheften**: Klicken Sie in der Seitenleiste mit der rechten Maustaste auf eine Datei oder einen Ordner und wählen Sie **Oben anheften**. Der Eintrag steht dann oben in seinem Ordner.
 - [ ] **Gesten im Leuchtkasten**: Klicken Sie weiter unten auf eine Illustration oder ein Diagramm. Zoomen Sie mit dem Mausrad oder durch Zusammenziehen auf dem Trackpad und verschieben Sie mit zwei Fingern auf einem Mac-Trackpad. Die Scrollrichtung folgt der Systemeinstellung.
 - [ ] **Tableiste einschalten**: Mit `Cmd+,` die Einstellungen öffnen und unter **Editor & Speichern** **Tableiste anzeigen** aktivieren. Geöffnete Dokumente erscheinen als Tabs in der Kopfzeile; zum Sortieren ziehen, mit `Ctrl+Tab` durchschalten.
-- [ ] **Direkt in der Vorschau bearbeiten**: Auf derselben Seite **In der Vorschau bearbeiten** aktivieren, mit `Cmd+3` die Vorschau öffnen und einen Absatz, eine Liste oder einen Codeblock anklicken. Er wird an Ort und Stelle zu seinem Markdown-Quelltext; `Esc` beendet die Bearbeitung.
+- [ ] Notion-Design und fließender Cursor: Notion unter Darstellung wählen. Bewegung reduzieren deaktiviert die Animation.
 - [ ] **Dateien schnell öffnen**: Mit `Cmd+O` eine Datei wählen, oder oben in der Seitenleiste **Datei oder Ordner öffnen** anklicken, um eine Datei zu wählen oder einen ganzen Ordner hinzuzufügen. Eine `.md`-Datei oder einen Ordner können Sie auch aus dem Finder oder Dateimanager direkt ins Fenster **ziehen**; ein Ordner erscheint in der Seitenleiste.
 - [ ] **Weiterarbeiten, wo Sie aufgehört haben**: Beim Start öffnet ZMark die Dateien, die beim letzten Beenden offen waren. Ein Doppelklick auf eine `.md`-Datei im Finder oder Dateimanager öffnet genau diese Datei.
 
@@ -62,7 +62,6 @@ Probieren Sie jeden Punkt aus und ändern Sie danach `[ ]` links im Quelltext zu
 | Funktion | Standardkürzel (Mac / Win & Linux) | Beschreibung |
 | --- | --- | --- |
 | Öffnen / Neuer Entwurf | `Cmd+O` / `Cmd+N` | Dateien und ungespeicherte Entwürfe parallel nutzen |
-| Quelltext / Geteilt / Vorschau | `Cmd+1` / `Cmd+2` / `Cmd+3` | Weiches, blockgenaues Synchronscrollen |
 | Seitenleiste / Gliederung | `Cmd+Shift+B` / `Cmd+Shift+O` | Ordnerbaum, Suche & Überschriften-Sprung |
 | Im Dokument suchen | `Cmd+F` (`Cmd+G` weiter) | Live-Trefferzahl und schnelle Navigation |
 | Eigenständiges HTML exportieren | `Cmd+Shift+E` | Eigenständiges HTML mit integriertem Stylesheet |
@@ -81,7 +80,7 @@ fn main() {
 ```json
 {
   "editor": "ZMark",
-  "views": ["source", "split", "preview"],
+  "views": ["live"],
   "tocBlock": true,
   "vectorSvgLightbox": true
 }
