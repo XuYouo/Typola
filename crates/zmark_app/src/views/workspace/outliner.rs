@@ -1189,7 +1189,7 @@ impl WorkspaceView {
             .px(px(40.))
             .pt(px(20.))
             .pb_4()
-            .bg(theme.surface)
+            .bg(self.canvas_background())
             .text_color(theme.text_primary)
             .font_family(crate::platform::ui_font())
             .capture_key_down(cx.listener(Self::outline_key_down))

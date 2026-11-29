@@ -1,3 +1,4 @@
+mod wallpaper;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::Sizable as _;
@@ -139,6 +140,7 @@ pub struct SettingsWindowView {
     /// Body and code font pickers, built on first use with the strings they show.
     font_selects: Option<(Entity<FontSelectState>, Entity<FontSelectState>, &'static I18nStrings)>,
     font_select_subs: Vec<Subscription>,
+    wallpaper_ui: wallpaper::WallpaperSettings,
 }
 
 impl SettingsWindowView {
@@ -201,6 +203,7 @@ impl SettingsWindowView {
             shortcut_interceptor: None,
             font_selects: None,
             font_select_subs: Vec::new(),
+            wallpaper_ui: wallpaper::WallpaperSettings::default(),
         }
     }
 
@@ -539,6 +542,9 @@ impl Render for SettingsWindowView {
             .font_selects
             .as_ref()
             .map(|(body, code, _)| (body.clone(), code.clone()));
+        let wallpaper_section = if self.current_tab == SettingsTab::Appearance {
+            Some(self.render_wallpaper_settings(window, cx))
+        } else { None };
         let current_tab = self.current_tab;
         let current_mode = self.preferences.theme;
         let current_palette = self.preferences.palette.clone();
@@ -949,6 +955,7 @@ impl Render for SettingsWindowView {
                     .child(match current_tab {
                         SettingsTab::Appearance => render_appearance_tab(
                             font_selects,
+                            wallpaper_section,
                             current_mode,
                             &current_palette,
                             effective_dark,
@@ -1644,6 +1651,7 @@ fn render_font_group(
 
 fn render_appearance_tab(
     font_selects: Option<(Entity<FontSelectState>, Entity<FontSelectState>)>,
+    wallpaper_section: Option<AnyElement>,
     current_mode: ThemeMode,
     current_palette: &str,
     effective_dark: bool,
@@ -1817,6 +1825,7 @@ fn render_appearance_tab(
                         ),
                 ),
         )
+        .when_some(wallpaper_section, |el, section| el.child(section))
         .when(is_custom_active, |el| {
             el.child(render_custom_theme_editor(&custom, theme, strings))
         })

@@ -219,6 +219,7 @@ pub struct WorkspaceView {
     pub editor_content_bounds: Option<Bounds<Pixels>>,
     pub source_rows: Arc<std::sync::Mutex<Vec<SourceRow>>>,
     live_editor: live::LiveEditor,
+    wallpaper: Option<Entity<crate::wallpaper::WallpaperView>>,
     outliner: outliner::OutlinerView,
     outline_sessions: HashMap<crate::state::DocKey, outliner::OutlinerView>,
     pub source_composition: Option<SourceComposition>,
@@ -418,6 +419,7 @@ impl WorkspaceView {
             editor_content_bounds: None,
             source_rows: Arc::new(std::sync::Mutex::new(Vec::new())),
             live_editor: live::LiveEditor::default(),
+            wallpaper: None,
             outliner: outliner::OutlinerView::default(),
             outline_sessions: HashMap::new(),
             source_composition: None,
@@ -3583,6 +3585,34 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(super) fn wallpaper_enabled(&self) -> bool {
+        let style = self.state.preferences.wallpaper.style(self.state.theme.is_dark);
+        style.path.is_some() && style.transparency < 100.0
+    }
+
+    pub(super) fn canvas_background(&self) -> Hsla {
+        if self.wallpaper_enabled() {
+            gpui::transparent_black()
+        } else {
+            self.state.theme.surface
+        }
+    }
+
+    fn sync_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wallpaper.is_none() && self.wallpaper_enabled() {
+            let wallpaper = cx.new(crate::wallpaper::WallpaperView::new);
+            cx.observe(&wallpaper, |_, _, cx| cx.notify()).detach();
+            self.wallpaper = Some(wallpaper);
+        }
+        if let Some(wallpaper) = &self.wallpaper {
+            let style = self.state.preferences.wallpaper.style(self.state.theme.is_dark).clone();
+            wallpaper.update(cx, |view, cx| {
+                view.configure(style, self.state.theme.surface, cx);
+                view.release_retired(window, cx);
+            });
+        }
+    }
+
     fn render_canvas_header(
         &self,
         window: &Window,
@@ -3679,7 +3709,7 @@ impl WorkspaceView {
             .w_full()
             .pl(header_pl)
             .pr(header_pr)
-            .bg(theme.surface)
+            .bg(self.canvas_background())
             .flex()
             .items_center()
             .justify_between()
@@ -4386,6 +4416,7 @@ impl Render for WorkspaceView {
             }
         }
 
+        self.sync_wallpaper(window, cx);
         let block_editor = self.block_editor_slot(window, cx);
         let block_motions = self.sample_block_motions(window);
         let live_editor = if self.state.doc().outline.is_some() {
@@ -4405,6 +4436,9 @@ impl Render for WorkspaceView {
         let export_notice_closing = self.export_notice_closing;
         let export_notice_generation = self.export_notice_generation;
         let theme = &self.state.theme;
+        let wallpaper_enabled = self.wallpaper_enabled();
+        let mut canvas_theme = theme.clone();
+        canvas_theme.surface = self.canvas_background();
         let strings = self.state.strings;
         let export_view = cx.entity().downgrade();
         let view_mode = self.state.view_mode;
@@ -4984,6 +5018,10 @@ impl Render for WorkspaceView {
             .flex()
             .flex_row()
             .bg(theme.bg)
+            .relative()
+            .when(wallpaper_enabled, |el| {
+                el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
+            })
             .text_color(theme.text_primary)
             // 1. Left Drawer (Files & TOC) with Bidirectional 180ms Animation
             .when(show_drawer, |body| {
@@ -4999,7 +5037,7 @@ impl Render for WorkspaceView {
                                 .h_full()
                                 .border_r_1()
                                 .border_color(theme.border)
-                                .bg(theme.bg)
+                                .bg(if wallpaper_enabled { gpui::transparent_black() } else { theme.bg })
                                 .overflow_hidden()
                                 .child({
                                     let view_search = cx.entity().clone();
@@ -5086,6 +5124,7 @@ impl Render for WorkspaceView {
                                     });
                                     let os = cx.platform_info().os;
                                     let search_params = crate::views::drawer::DrawerSearchParams {
+                                        wallpaper: wallpaper_enabled,
                                         search_query: self.state.search_query.clone(),
                                         has_search_matches: self.state.has_search_matches(),
                                         search_in_progress: self.state.search_in_progress,
@@ -5174,7 +5213,7 @@ impl Render for WorkspaceView {
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .h_full()
-                    .bg(theme.surface)
+                    .bg(self.canvas_background())
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -5672,7 +5711,7 @@ impl Render for WorkspaceView {
                                                                 self.source_code_blocks.clone(),
                                                                 !self.state.doc().is_parse_stale() && self.source_composition.is_none(),
                                                                 self.source_display_cursor(),
-                                                                theme,
+                                                                &canvas_theme,
                                                                 strings,
                                                                 self.state.preferences.font_size,
                                                                 self.state.preferences.line_height,
@@ -5710,7 +5749,7 @@ impl Render for WorkspaceView {
                                                     )
                                                     .child(crate::views::preview::render_preview_pane_with_callbacks(
                                                         self.state.doc().parsed.clone(),
-                                                        theme,
+                                                        &canvas_theme,
                                                         strings,
                                                         self.state.preferences.max_column_width,
                                                         self.state.preferences.font_size,
@@ -5785,7 +5824,7 @@ impl Render for WorkspaceView {
                                                                     self.source_code_blocks.clone(),
                                                                     !self.state.doc().is_parse_stale() && self.source_composition.is_none(),
                                                                     self.source_display_cursor(),
-                                                                    theme,
+                                                                    &canvas_theme,
                                                                     strings,
                                                                     self.state.preferences.font_size,
                                                                     self.state.preferences.line_height,
@@ -5859,7 +5898,7 @@ impl Render for WorkspaceView {
                                                                 )
                                                                 .child(crate::views::preview::render_preview_pane_with_callbacks(
                                                                     self.state.doc().parsed.clone(),
-                                                                    theme,
+                                                                    &canvas_theme,
                                                                     strings,
                                                                     self.state.preferences.max_column_width,
                                                                     self.state.preferences.font_size,

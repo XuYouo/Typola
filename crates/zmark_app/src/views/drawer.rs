@@ -19,6 +19,7 @@ pub use gpui_component::input::InputState as SearchInput;
 
 #[derive(Clone, Default)]
 pub struct DrawerSearchParams {
+    pub wallpaper: bool,
     pub search_query: String,
     pub has_search_matches: bool,
     pub search_in_progress: bool,
@@ -238,7 +239,7 @@ pub fn render_drawer_with_search(
     let mut root_container = div()
         .w_full()
         .h_full()
-        .bg(theme.bg)
+        .bg(if search.wallpaper { theme.bg.opacity(0.18) } else { theme.bg })
         .border_r_1()
         .border_color(theme.border)
         .flex()
