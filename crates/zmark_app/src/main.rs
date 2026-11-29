@@ -105,6 +105,14 @@ fn main() {
 
             view.update(cx, |this, cx| {
                 this.install_window_activation_observer(window, cx);
+                // A move between displays changes the candidate's screen
+                // coordinates even if the caret stays put within the window.
+                cx.observe_window_bounds(window, |_, window, _| {
+                    if window.is_window_active() {
+                        window.invalidate_character_coordinates();
+                    }
+                })
+                .detach();
                 this.on_document_swapped(Some(window), cx);
                 cx.on_app_quit(|this, _cx| {
                     let _ = this.state.remember_session();

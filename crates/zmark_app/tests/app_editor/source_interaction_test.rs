@@ -347,6 +347,35 @@ fn native_source_ime_explicit_ranges_and_invalid_surrogates_are_atomic(
 }
 
 #[gpui::test]
+fn ime_candidate_uses_the_painted_caret_until_preedit_layout_is_ready(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = source_window(cx, "");
+    let caret = cx.update(|window, cx| {
+        view.update(cx, |ws, cx| {
+            let bounds = ws.editor_content_bounds.unwrap();
+            let caret = ws.bounds_for_range(0..0, bounds, window, cx).unwrap();
+            assert!(caret.size.height > gpui::px(0.));
+            ws.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            // The IME asks before the empty row has been redrawn with "ni".
+            assert_eq!(ws.bounds_for_range(0..2, bounds, window, cx), Some(caret));
+            assert_eq!(ws.bounds_for_range(2..2, bounds, window, cx), Some(caret));
+            caret
+        })
+    });
+    draw(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |ws, cx| {
+            let bounds = ws.editor_content_bounds.unwrap();
+            let marked = ws.bounds_for_range(0..2, bounds, window, cx).unwrap();
+            let end = ws.bounds_for_range(2..2, bounds, window, cx).unwrap();
+            assert_eq!(marked.origin, caret.origin);
+            assert!(marked.size.width > gpui::px(0.));
+            assert_eq!(end.left(), marked.right());
+            assert_eq!(end.size.width, gpui::px(0.));
+        });
+    });
+}
+
+#[gpui::test]
 fn native_source_ime_selection_stays_in_preedit_and_is_painted(cx: &mut gpui::TestAppContext) {
     let (view, cx) = source_window(cx, "a😀 tail");
     cx.update(|window, cx| {

@@ -225,6 +225,7 @@ pub struct WorkspaceView {
     outliner: outliner::OutlinerView,
     outline_sessions: HashMap<crate::state::DocKey, outliner::OutlinerView>,
     pub source_composition: Option<SourceComposition>,
+    source_ime_caret: Option<Bounds<Pixels>>,
     pub source_drag: Option<SourceDrag>,
     /// Press, released flag, and whether it landed in the block editor.
     source_click_after_composition: Option<(MouseDownEvent, bool, bool)>,
@@ -428,6 +429,7 @@ impl WorkspaceView {
             outliner: outliner::OutlinerView::default(),
             outline_sessions: HashMap::new(),
             source_composition: None,
+            source_ime_caret: None,
             source_drag: None,
             source_click_after_composition: None,
             block_edit: None,
@@ -574,6 +576,7 @@ impl WorkspaceView {
         self.discard_block_edit();
         self.pending_block_click = None;
         self.cancel_source_composition();
+        self.source_ime_caret = None;
         self.end_source_drag();
         self.source_rows.lock().unwrap().clear();
         self.cancel_pending_preview_seek();
@@ -4199,6 +4202,7 @@ impl Render for WorkspaceView {
         // A newly mounted Input may not yet have a focus path when it takes focus.
         if !self.source_accepts_input(window, cx) {
             self.cancel_source_composition();
+            self.source_ime_caret = None;
             self.end_source_drag();
         }
         if self.source_focus_subscription.is_none() {

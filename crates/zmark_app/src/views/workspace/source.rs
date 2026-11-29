@@ -20,6 +20,7 @@ pub struct SourceComposition {
     pub selected: Range<usize>,
     pub display: Arc<Vec<String>>,
     pub cursor: (usize, usize),
+    awaiting_layout: bool,
 }
 
 impl SourceComposition {
@@ -250,7 +251,35 @@ impl WorkspaceView {
         self.source_click_after_composition = click;
     }
 
+    fn update_ime_caret(&mut self, window: &Window) {
+        let (line, column) = self.source_display_cursor();
+        let caret = self.active_source_rows().lock().unwrap().iter().rev().find_map(|row| {
+            if row.visual.physical_line_idx != line {
+                return None;
+            }
+            let x = *row.positions.get(column.checked_sub(row.visual.char_start)?)?;
+            Some(Bounds::new(
+                point(row.bounds.left() + px(x), row.bounds.top()),
+                size(px(0.), row.bounds.size.height),
+            ))
+        });
+        let Some(caret) = caret else {
+            if self.source_composition.is_none() {
+                self.source_ime_caret = None;
+            }
+            return;
+        };
+        let preedit_laid_out = self.source_composition.as_mut()
+            .is_some_and(|composition| std::mem::take(&mut composition.awaiting_layout));
+        if self.source_ime_caret.replace(caret) != Some(caret) || preedit_laid_out {
+            window.invalidate_character_coordinates();
+        }
+    }
+
     pub fn source_after_paint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_accepts_input(window, cx) {
+            self.update_ime_caret(window);
+        }
         if let Some((event, released, in_block)) = self.source_click_after_composition.take() {
             self.source_mouse_down_from(&event, in_block, window, cx);
             if released {
@@ -1286,6 +1315,7 @@ impl EntityInputHandler for WorkspaceView {
             selected,
             display,
             cursor,
+            awaiting_layout: true,
         });
         self.cached_visual_rev = usize::MAX;
         window.notify_text_input_changed(&self.focus_handle);
@@ -1336,9 +1366,25 @@ impl EntityInputHandler for WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.selection_bounds_for_range(range, bounds, window, cx)
-            .into_iter()
-            .next()
+        // AppKit can ask synchronously after setMarkedText, before the new
+        // preedit has painted. The previous rows describe a different string.
+        if self.source_composition.as_ref().is_some_and(|c| c.awaiting_layout) {
+            if let Some(caret) = self.source_ime_caret {
+                return Some(caret);
+            }
+        }
+        let insertion = range.is_empty();
+        let rects = self.selection_bounds_for_range(range, bounds, window, cx);
+        let first_rect = if insertion {
+            // A soft-wrap boundary also ends the preceding row. The editor
+            // draws the insertion point at the start of the following row.
+            rects.into_iter().next_back().map(|rect| {
+                Bounds::new(rect.origin, size(px(0.), rect.size.height))
+            })
+        } else {
+            rects.into_iter().next()
+        };
+        first_rect.or_else(|| self.source_composition.as_ref().and(self.source_ime_caret))
     }
 
     fn character_index_for_point(
