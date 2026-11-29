@@ -18,6 +18,7 @@ impl SettingsWindowView {
         mut preferences: WallpaperPreferences,
         cx: &mut Context<Self>,
     ) {
+        let strings = self.strings;
         preferences.sanitize();
         let Some(ws) = self.workspace.upgrade() else {
             return;
@@ -36,12 +37,18 @@ impl SettingsWindowView {
                 self.preferences.wallpaper = preferences;
                 self.wallpaper_ui.notice = None;
             }
-            Err(error) => self.wallpaper_ui.notice = Some(format!("壁纸设置保存失败：{error}")),
+            Err(error) => {
+                self.wallpaper_ui.notice = Some(format!(
+                    "{}: {}",
+                    strings.ui_failed_to_save_wallpaper_settings, error
+                ))
+            }
         }
         cx.notify();
     }
 
     fn choose_wallpaper(&mut self, dark: bool, cx: &mut Context<Self>) {
+        let strings = self.strings;
         if self.wallpaper_ui.loading {
             return;
         }
@@ -62,7 +69,7 @@ impl SettingsWindowView {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择本地壁纸图片".into()),
+            prompt: Some(strings.ui_select_local_wallpaper_image.into()),
         });
         cx.spawn(async move |this, cx| {
             let result = match paths.await {
@@ -75,7 +82,7 @@ impl SettingsWindowView {
                     )
                 }
                 Ok(Ok(_)) => None,
-                _ => Some(Err("无法打开图片选择窗口".into())),
+                _ => Some(Err(strings.ui_unable_to_open_image_selection_window.into())),
             };
             _ = this.update(cx, |this, cx| {
                 this.wallpaper_ui.loading = false;
@@ -88,7 +95,11 @@ impl SettingsWindowView {
                         this.apply_wallpaper_preferences(preferences, cx);
                     }
                     Some(Err(error)) => {
-                        this.wallpaper_ui.notice = Some(format!("导入壁纸失败：{error}"))
+                        this.wallpaper_ui.notice = Some(format!(
+                            "{}: {}",
+                            strings.ui_failed_to_import_wallpaper,
+                            localize_wallpaper_error(&error, strings)
+                        ))
                     }
                     None => {}
                 }
@@ -103,6 +114,7 @@ impl SettingsWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let strings = self.strings;
         let dark = self.wallpaper_ui.dark.unwrap_or(self.theme.is_dark);
         let style = self.preferences.wallpaper.style(dark).clone();
         if self
@@ -165,7 +177,7 @@ impl SettingsWindowView {
         let theme = self.theme.clone();
         let mode_buttons = div().w(px(160.)).child(
             render_segmented("wallpaper_mode", Some(usize::from(dark)), 2, &theme).children(
-                [(false, "白天"), (true, "黑夜")]
+                [(false, strings.ui_daytime), (true, strings.ui_dark_night)]
                     .into_iter()
                     .map(|(mode, label)| {
                         render_segment(
@@ -191,9 +203,9 @@ impl SettingsWindowView {
             .child(render_secondary_button(
                 "wallpaper_choose",
                 if self.wallpaper_ui.loading {
-                    "正在导入…"
+                    strings.ui_importing
                 } else {
-                    "选择图片…"
+                    strings.ui_select_image
                 },
                 &theme,
                 cx.listener(move |this, _, _, cx| this.choose_wallpaper(dark, cx)),
@@ -201,7 +213,7 @@ impl SettingsWindowView {
             .when(style.path.is_some(), |el| {
                 el.child(render_text_button(
                     "wallpaper_clear".into(),
-                    "移除壁纸",
+                    strings.ui_remove_wallpaper,
                     &theme,
                     cx.listener(move |this, _, _, cx| {
                         let mut preferences = this.preferences.wallpaper.clone();
@@ -223,33 +235,33 @@ impl SettingsWindowView {
             .map(|e| e.name.clone())
             .unwrap_or_else(|| {
                 if style.path.is_some() {
-                    "已设置壁纸".into()
+                    strings.ui_wallpaper_set.into()
                 } else {
-                    "未设置壁纸".into()
+                    strings.ui_no_wallpaper_set.into()
                 }
             });
         let rows = vec![
             render_setting_row(
                 if dark {
-                    "正在设置黑夜壁纸"
+                    strings.ui_setting_dark_night_wallpaper
                 } else {
-                    "正在设置白天壁纸"
+                    strings.ui_setting_daytime_wallpaper
                 },
-                Some("白天与黑夜独立设置，跟随应用主题切换。".into()),
+                Some(strings.ui_day_and_night_settings_are_independent_and_switch_with_the_application_theme.into()),
                 mode_buttons,
                 &theme,
             )
             .into_any_element(),
             render_setting_row(
                 name,
-                Some("支持 PNG、JPEG、WebP、GIF（静态首帧）".into()),
+                Some(strings.ui_support_png_jpeg_webp_gif_static_first_frame.into()),
                 actions,
                 &theme,
             )
             .into_any_element(),
             render_setting_row(
-                "透明度",
-                Some("数值越高，壁纸越淡。".into()),
+                strings.ui_transparency,
+                Some(strings.ui_the_higher_the_value_the_lighter_the_wallpaper.into()),
                 div()
                     .flex()
                     .items_center()
@@ -264,8 +276,8 @@ impl SettingsWindowView {
             )
             .into_any_element(),
             render_setting_row(
-                "磨砂程度",
-                Some("模糊壁纸，文字保持清晰。".into()),
+                strings.ui_degree_of_frosting,
+                Some(strings.ui_blur_the_wallpaper_and_keep_the_text_clear.into()),
                 div()
                     .flex()
                     .items_center()
@@ -285,7 +297,11 @@ impl SettingsWindowView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(render_setting_group(Some("壁纸".into()), rows, &theme))
+            .child(render_setting_group(
+                Some(strings.ui_wallpaper.into()),
+                rows,
+                &theme,
+            ))
             .child(
                 div()
                     .relative()
@@ -303,11 +319,15 @@ impl SettingsWindowView {
                             .flex_col()
                             .gap_2()
                             .child(if dark {
-                                "黑夜壁纸预览"
+                                strings.ui_dark_night_wallpaper_preview
                             } else {
-                                "白天壁纸预览"
+                                strings.ui_daytime_wallpaper_preview
                             })
-                            .child(div().text_sm().child("正文示例：记录今天的想法。")),
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .child(strings.ui_text_example_record_your_thoughts_today),
+                            ),
                     ),
             )
             .when_some(error, |el, error| {
@@ -315,12 +335,12 @@ impl SettingsWindowView {
                     div()
                         .text_sm()
                         .text_color(theme.destructive_text())
-                        .child(error),
+                        .child(localize_wallpaper_error(&error, strings)),
                 )
             })
             .when(!self.preferences.wallpaper.history.is_empty(), |el| {
-                el.child(render_section_title("最近使用", &theme)).child(
-                    div().flex().flex_wrap().gap_2().children(
+                el.child(render_section_title(strings.ui_recently_used, &theme))
+                    .child(div().flex().flex_wrap().gap_2().children(
                         self.preferences.wallpaper.history.iter().map(|entry| {
                             let path = entry.path.clone();
                             let selected = style.path.as_ref() == Some(&path);
@@ -335,8 +355,11 @@ impl SettingsWindowView {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if !path.is_file() {
-                                        this.wallpaper_ui.notice =
-                                            Some("这张壁纸已丢失，请重新导入。".into());
+                                        this.wallpaper_ui.notice = Some(
+                                            strings
+                                                .ui_this_wallpaper_has_been_lost_please_re_import_it
+                                                .into(),
+                                        );
                                         cx.notify();
                                         return;
                                     }
@@ -365,9 +388,24 @@ impl SettingsWindowView {
                                         .child(entry.name.clone()),
                                 )
                         }),
-                    ),
-                )
+                    ))
             })
             .into_any_element()
+    }
+}
+
+fn localize_wallpaper_error(error: &str, strings: &zmark_core::i18n::I18nStrings) -> String {
+    if let Some(detail) = error.strip_prefix("wallpaper_load_error:") {
+        return format!(
+            "{}: {}",
+            strings.wallpaper_load_error,
+            localize_wallpaper_error(detail, strings)
+        );
+    }
+    match error {
+        "wallpaper_size_error" => strings.wallpaper_size_error.to_owned(),
+        "wallpaper_format_error" => strings.wallpaper_format_error.to_owned(),
+        "wallpaper_dimensions_error" => strings.wallpaper_dimensions_error.to_owned(),
+        _ => error.to_owned(),
     }
 }

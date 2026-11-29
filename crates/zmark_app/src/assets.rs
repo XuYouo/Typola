@@ -4,6 +4,13 @@ use std::borrow::Cow;
 pub struct AppAssets;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("icons/note.svg", include_bytes!("../assets/icons/note.svg")),
+    ("icons/check-square.svg", include_bytes!("../assets/icons/check-square.svg")),
+    ("icons/square.svg", include_bytes!("../assets/icons/square.svg")),
+    ("icons/diamond.svg", include_bytes!("../assets/icons/diamond.svg")),
+    ("icons/star.svg", include_bytes!("../assets/icons/star.svg")),
+    ("icons/chevron-down.svg", include_bytes!("../assets/icons/chevron-down.svg")),
+    ("icons/chevron-right.svg", include_bytes!("../assets/icons/chevron-right.svg")),
     ("icons/undo.svg", include_bytes!("../assets/icons/undo.svg")),
     ("icons/pin.svg", include_bytes!("../assets/icons/pin.svg")),
     ("icons/arrow-up.svg", include_bytes!("../assets/icons/arrow-up.svg")),
