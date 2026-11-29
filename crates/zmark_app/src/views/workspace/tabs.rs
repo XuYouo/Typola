@@ -82,6 +82,7 @@ impl WorkspaceView {
             let is_active = active.as_ref() == Some(&key);
             let dirty = if is_active { active_dirty } else { open.doc.status != DocumentStatus::Clean };
             let title = open.doc.display_name_with_fallback(strings.untitled_file);
+            let title = zmark_core::file_ops::file_label(&title).to_owned();
             let tooltip = match &open.doc.path {
                 Some(path) => path.to_string_lossy().into_owned(),
                 None => strings.draft_unsaved_hint.to_string(),

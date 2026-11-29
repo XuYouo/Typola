@@ -3663,7 +3663,7 @@ impl WorkspaceView {
             } else {
                 strings.draft_unsaved_hint.to_string()
             };
-            (title, tooltip)
+            (zmark_core::file_ops::file_label(&title).to_owned(), tooltip)
         } else {
             (
                 strings.no_document_open.to_string(),
@@ -4620,24 +4620,6 @@ impl Render for WorkspaceView {
             },
         );
 
-        let view_new_file = cx.entity().clone();
-        let on_new_file_in_dir = Arc::new(
-            move |dir: &std::path::PathBuf, window: &mut Window, cx: &mut App| {
-                view_new_file.update(cx, |this, cx| {
-                    match this.state.create_file_in_dir(dir) {
-                        Ok(_) => {
-                            this.on_document_swapped(Some(window), cx);
-                        }
-                        Err(e) => {
-                            this.state
-                                .set_error(format!("Failed to create file: {}", e));
-                        }
-                    }
-                    cx.notify();
-                });
-            },
-        );
-
         let loose_docs = self.state.loose_docs();
 
         let view_lb = cx.entity().clone();
@@ -5172,7 +5154,6 @@ impl Render for WorkspaceView {
                                         on_select_heading_drawer,
                                         on_open_folder,
                                         on_toggle_drawer,
-                                        on_new_file_in_dir,
                                     )
                                 }),
                         )

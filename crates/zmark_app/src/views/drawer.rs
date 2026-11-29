@@ -10,7 +10,8 @@ use crate::state::{root_label, DocKey, DrawerTab, FileTreeNode, OpenDoc, Workspa
 use crate::theme::ThemeColors;
 use gpui_component::{
     button::{Button, ButtonVariants},
-    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    popover::Popover,
     IconName, Sizable,
 };
 
@@ -77,7 +78,6 @@ pub fn render_drawer_with_search(
     on_select_heading: Arc<dyn Fn(usize, &mut Window, &mut App)>,
     on_open_folder: Arc<dyn Fn(&mut Window, &mut App)>,
     on_toggle_drawer: Arc<dyn Fn(&mut Window, &mut App)>,
-    on_new_file_in_dir: Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>,
 ) -> impl IntoElement {
     let t1 = on_select_tab.clone();
     let t2 = on_select_tab.clone();
@@ -590,37 +590,12 @@ pub fn render_drawer_with_search(
                                         )
                                     });
 
-                                let on_new_file_root = on_new_file_in_dir.clone();
-                                let root_dir_path = root.path.clone();
                                 let right_part = div()
                                     .child(path_actions(root.path.clone(), "drawer_root_row", search, strings))
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("btn_new_file_root_{}", root_idx)))
-                                            .w(px(16.))
-                                            .h(px(16.))
-                                            .rounded(px(3.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(12.))
-                                            .text_color(theme.text_muted)
-                                            .opacity(0.0)
-                                            .group_hover("drawer_root_row", |s| s.opacity(1.0))
-                                            .hover(|s| s.bg(rgba(0xffffff20)).text_color(theme.text_primary))
-                                            .tooltip(move |_window, cx| {
-                                                let t = strings.new_file.to_string();
-                                                cx.new(|_| DrawerTooltipView { text: t }).into()
-                                            })
-                                            .on_mouse_down(MouseButton::Left, move |_e, window, cx| {
-                                                cx.stop_propagation();
-                                                on_new_file_root(&root_dir_path, window, cx);
-                                            })
-                                            .child("+"),
-                                    )
+                                    .child(folder_create_menu(root.path.clone(), "drawer_root_row", search, theme))
                                     .when(search.pinned_paths.contains(&root.path), |el| el.child(pin_badge(&root.path, search, theme, strings)));
 
                                 root_header = root_header.child(left_part).child(right_part);
@@ -651,7 +626,6 @@ pub fn render_drawer_with_search(
                                             &search.search_query,
                                             search,
                                             &on_toggle_folder,
-                                            &on_new_file_in_dir,
                                             &on_select_file,
                                             &on_rename_file,
                                             &on_close_doc,
@@ -992,7 +966,6 @@ fn render_file_tree_nodes(
     search_query: &str,
     params: &DrawerSearchParams,
     on_toggle_folder: &Arc<dyn Fn(usize, &PathBuf, &mut Window, &mut App)>,
-    on_new_file_in_dir: &Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>,
     on_select_file: &Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>,
     on_rename_file: &Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>,
     on_close_doc: &Arc<dyn Fn(&DocKey, &mut Window, &mut App)>,
@@ -1055,37 +1028,12 @@ fn render_file_tree_nodes(
                         }).child(folder_name).into_any_element()),
                 );
 
-            let on_new_file_dir = on_new_file_in_dir.clone();
-            let dir_path = node.path.clone();
             let right_part = div()
                 .child(path_actions(node.path.clone(), "drawer_dir_row", params, strings))
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .id(SharedString::from(format!("btn_new_file_dir_{}_{}_{}", root_idx, depth, node_idx)))
-                        .w(px(16.))
-                        .h(px(16.))
-                        .rounded(px(3.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.))
-                        .text_color(theme.text_muted)
-                        .opacity(0.0)
-                        .group_hover("drawer_dir_row", |s| s.opacity(1.0))
-                        .hover(|s| s.bg(rgba(0xffffff20)).text_color(theme.text_primary))
-                        .tooltip(move |_window, cx| {
-                            let t = strings.new_file.to_string();
-                            cx.new(|_| DrawerTooltipView { text: t }).into()
-                        })
-                        .on_mouse_down(MouseButton::Left, move |_e, window, cx| {
-                            cx.stop_propagation();
-                            on_new_file_dir(&dir_path, window, cx);
-                        })
-                        .child("+"),
-                )
+                .child(folder_create_menu(node.path.clone(), "drawer_dir_row", params, theme))
                 .when(params.pinned_paths.contains(&node.path), |el| el.child(pin_badge(&node.path, params, theme, strings)));
 
             let row_handler = params.on_row.clone();
@@ -1129,7 +1077,6 @@ fn render_file_tree_nodes(
                     search_query,
                     params,
                     on_toggle_folder,
-                    on_new_file_in_dir,
                     on_select_file,
                     on_rename_file,
                     on_close_doc,
@@ -1257,6 +1204,100 @@ fn render_file_tree_nodes(
                 .child(left_part);
             out.push(path_context_menu(item.child(file_content).child(right_part), node.path.clone(), params, theme, strings).into_any_element());
         }
+    }
+}
+
+#[derive(Default)]
+struct FolderCreateMenuState {
+    open: bool,
+    menu: Option<Entity<PopupMenu>>,
+}
+
+#[derive(IntoElement)]
+struct FolderCreateMenu {
+    path: PathBuf,
+    group: &'static str,
+    text: Hsla,
+    new_file: Option<Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>>,
+    new_outline: Option<Arc<dyn Fn(Option<&PathBuf>, &mut Window, &mut App)>>,
+}
+
+fn folder_create_menu(path: PathBuf, group: &'static str, params: &DrawerSearchParams, theme: &ThemeColors) -> FolderCreateMenu {
+    FolderCreateMenu {
+        path, group, text: theme.text_muted,
+        new_file: params.on_new_file.clone(),
+        new_outline: params.on_new_outline.clone(),
+    }
+}
+
+impl RenderOnce for FolderCreateMenu {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id: SharedString = format!("folder_create:{}", self.path.display()).into();
+        let state = window.use_keyed_state(id.clone(), cx, |_, _| FolderCreateMenuState::default());
+        let open = state.read(cx).open;
+        let owner = window.current_view();
+        let hover_state = state.clone();
+        let click_state = state.clone();
+        let change_state = state.downgrade();
+        let trigger = Button::new("folder_create_trigger")
+            .icon(IconName::Plus).ghost().small().size(px(16.))
+            .text_color(self.text)
+            .opacity(if open { 1.0 } else { 0.0 })
+            .group_hover(self.group, |s| s.opacity(1.0))
+            .on_hover(move |hovered, _, cx| {
+                if *hovered && !hover_state.read(cx).open {
+                    hover_state.update(cx, |state, _| state.open = true);
+                    cx.notify(owner);
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                // An already hovered menu stays open when the plus is clicked.
+                // Consume the press so it cannot toggle the enclosing folder.
+                cx.stop_propagation();
+                click_state.update(cx, |state, _| state.open = true);
+                cx.notify(owner);
+            });
+
+        Popover::new(SharedString::from(format!("popover:{id}"))).appearance(false).overlay_closable(false)
+            .open(open).trigger(trigger)
+            .on_open_change(move |open, _, cx| {
+                _ = change_state.update(cx, |state, _| {
+                    state.open = *open;
+                    if !open { state.menu = None; }
+                });
+                cx.notify(owner);
+            })
+            .content(move |_, window, cx| {
+                if let Some(menu) = state.read(cx).menu.clone() { return menu; }
+                let new_file = self.new_file.clone();
+                let new_outline = self.new_outline.clone();
+                let path = self.path.clone();
+                let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
+                    if let Some(callback) = new_file {
+                        let path = path.clone();
+                        menu = menu.item(PopupMenuItem::new("新建 Markdown 笔记")
+                            .on_click(move |_, window, cx| callback(&path, window, cx)));
+                    }
+                    if let Some(callback) = new_outline {
+                        menu = menu.item(PopupMenuItem::new("新建大纲笔记")
+                            .on_click(move |_, window, cx| callback(Some(&path), window, cx)));
+                    }
+                    menu
+                });
+                state.update(cx, |state, _| state.menu = Some(menu.clone()));
+                menu.focus_handle(cx).focus(window, cx);
+                let popover = cx.entity().downgrade();
+                let menu_state = state.downgrade();
+                window.subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                    _ = popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                    _ = menu_state.update(cx, |state, _| {
+                        state.open = false;
+                        state.menu = None;
+                    });
+                    cx.notify(owner);
+                }).detach();
+                menu
+            })
     }
 }
 
