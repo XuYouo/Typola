@@ -1153,17 +1153,9 @@ impl WorkspaceView {
         let line_height = zmark_core::config::Preferences::sanitize_line_height(
             self.state.preferences.line_height,
         );
-        let pane_width = self.editor_content_bounds.map_or_else(
-            || {
-                f32::from(window.viewport_size().width)
-                    - if self.state.drawer_open {
-                        self.state.preferences.drawer_width
-                    } else {
-                        0.
-                    }
-            },
-            |b| f32::from(b.size.width),
-        );
+        // Use this frame's sidebar geometry. Bounds from the previous prepaint
+        // lag behind a resize and make the text/caret catch up after it stops.
+        let pane_width = f32::from(window.viewport_size().width) - self.visible_drawer_width();
         let width = (pane_width - 80.)
             .min(self.state.preferences.max_column_width)
             .max(80.);

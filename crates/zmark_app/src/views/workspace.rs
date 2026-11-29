@@ -182,6 +182,8 @@ pub struct WorkspaceView {
     pub parse_paused: bool,
     pub drawer_closing: bool,
     drawer_close_task: Option<Task<()>>,
+    drawer_transition: gpui_base::motion::TransitionState<f32>,
+    drawer_progress: f32,
     pub settings_window: Option<WindowHandle<gpui_component::Root>>,
     settings_window_opening: bool,
     pub copied_code_hash: Option<(u64, std::time::Instant)>,
@@ -343,6 +345,7 @@ impl WorkspaceView {
         let mut preview_list = PreviewScrollState::new();
         preview_list.reset(state.doc().parsed.blocks.len());
         let preview_doc = state.active.clone();
+        let drawer_progress = if state.drawer_open { 1.0 } else { 0.0 };
         let mut view = Self {
             state,
             focus_handle: cx.focus_handle(),
@@ -384,6 +387,8 @@ impl WorkspaceView {
             parse_paused: false,
             drawer_closing: false,
             drawer_close_task: None,
+            drawer_transition: Default::default(),
+            drawer_progress,
             settings_window: None,
             settings_window_opening: false,
             copied_code_hash: None,
@@ -1095,11 +1100,7 @@ impl WorkspaceView {
     }
 
     pub fn compute_editor_max_width_px(&self, window: &Window) -> f32 {
-        let drawer_w = if self.state.drawer_open {
-            px(self.state.preferences.drawer_width)
-        } else {
-            px(0.)
-        };
+        let drawer_w = px(self.visible_drawer_width());
         let available_w = match self.state.view_mode {
             ViewMode::Split => (window.viewport_size().width - drawer_w) * self.split_ratio,
             _ => window.viewport_size().width - drawer_w,
@@ -2621,7 +2622,12 @@ impl WorkspaceView {
         }
     }
 
+    fn visible_drawer_width(&self) -> f32 {
+        (self.state.preferences.drawer_width * self.drawer_progress).round()
+    }
+
     pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        self.is_resizing_drawer = false;
         self.drawer_close_task = None;
         if self.state.preferences.reduce_motion {
             self.state.drawer_open = !self.state.drawer_open;
@@ -3624,8 +3630,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let is_macos = cfg!(target_os = "macos");
-        let drawer_open = self.state.drawer_open;
-        let view_mode = if self.is_live_markdown() { ViewMode::Preview } else { ViewMode::Source };
         let strings = self.state.strings;
         let auto_save = self.state.preferences.auto_save && self.state.doc().path.is_some();
         let show_tabs = self.state.preferences.show_tab_bar && self.state.active.is_some();
@@ -3636,12 +3640,6 @@ impl WorkspaceView {
 
         let os = cx.platform_info().os;
         let prefs = &self.state.preferences;
-        let tip_expand = crate::actions::label_with_shortcut(
-            strings.directory_drawer,
-            prefs,
-            zmark_core::config::ShortcutActionId::ToggleDrawer,
-            os,
-        );
         let tip_find = crate::actions::label_with_shortcut(
             strings.find_in_file,
             prefs,
@@ -3662,22 +3660,16 @@ impl WorkspaceView {
         );
 
         let viewport_w = f32::from(window.viewport_size().width);
-        let col_w = self.state.preferences.max_column_width;
-        // Tabs start at the canvas edge instead of the text column so more fit.
-        let header_pl = px(if show_tabs {
-            adaptive_header_padding(is_macos, is_fullscreen, drawer_open)
-        } else {
-            calculate_title_header_padding(
-                is_macos,
-                is_fullscreen,
-                drawer_open,
-                view_mode,
-                viewport_w,
-                col_w,
-                self.editor_text_start_offset(window),
-                self.state.preferences.drawer_width,
-            )
-        });
+        // The sidebar and the title share one sampled progress. Include the
+        // fixed toggle's 28px + 6px gap in the collapsed inset, so no control
+        // gets inserted into the title's flex row at the end of the animation.
+        let open_inset = adaptive_header_padding(is_macos, is_fullscreen, true);
+        let closed_inset = adaptive_header_padding(is_macos, is_fullscreen, false) + 34.0;
+        // Round the absolute text position once. Rounding the sidebar width
+        // and this inset independently can move the text backwards by 1px.
+        let header_start = closed_inset
+            + (self.state.preferences.drawer_width + open_inset - closed_inset) * self.drawer_progress;
+        let header_pl = px(header_start.round() - self.visible_drawer_width());
 
         // Right padding: on Windows/Linux, reserve 138px for system window controls (min/max/close).
         let header_pr = px(crate::platform::TRAILING_WINDOW_CONTROL_INSET);
@@ -3714,7 +3706,7 @@ impl WorkspaceView {
             .items_center()
             .justify_between()
             .gap_2()
-            // Left Group: Expand sidebar button (when collapsed) + Document Title
+            // Left Group: document title or tabs; the sidebar toggle stays fixed.
             .child(
                 div()
                     .flex()
@@ -3724,18 +3716,6 @@ impl WorkspaceView {
                     // With tabs the group takes all the room left of the tools, so the
                     // tab bar always reaches them however wide they are.
                     .when(is_renaming || show_tabs || self.find.open, |el| el.flex_1())
-                    .when(!drawer_open, |el| {
-                        el.child(render_icon_button(
-                            "btn_expand_drawer",
-                            tip_expand,
-                            false,
-                            theme,
-                            render_sidebar_icon(theme.text_muted),
-                            cx.listener(|this, _, _window, cx| {
-                                this.toggle_drawer(cx);
-                            }),
-                        ))
-                    })
                     .child(if show_tabs {
                         self.render_tab_bar(theme, is_dirty, cx)
                     } else if is_renaming && active_key.is_some() {
@@ -3923,7 +3903,7 @@ impl WorkspaceView {
                                 },
                             )
                             .when(self.find.open, |el| {
-                                let canvas_width = viewport_w - if drawer_open { self.state.preferences.drawer_width } else { 0. };
+                                let canvas_width = viewport_w - self.visible_drawer_width();
                                 let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - 160.).clamp(180., 360.);
                                 el.child(self.render_find(find_width, cx))
                             })
@@ -4201,6 +4181,15 @@ impl Render for WorkspaceView {
         self.state.theme.refresh_native_selection(window.is_window_active());
         crate::theme::sync_component_theme(&self.state.theme, cx);
         cx.set_reduce_motion(self.state.preferences.reduce_motion);
+        // Sample once per frame, before laying out either pane. Caller-owned
+        // transition state preserves the current position on rapid reversals.
+        self.drawer_progress = self.drawer_transition.sample(
+            if self.state.drawer_open && !self.drawer_closing { 1.0 } else { 0.0 },
+            gpui_base::motion::Transition::new(std::time::Duration::from_millis(180))
+                .ease(|t| t * t * (3.0 - 2.0 * t)),
+            window,
+            cx,
+        ).value;
         let locale = self.state.preferences.locale.resolve();
         if let Some((_, tag, _)) = zmark_core::i18n::SupportedLocale::all().iter().find(|(candidate, _, _)| *candidate == locale) {
             let tag = if *tag == "pt" { "pt-BR" } else { *tag };
@@ -4611,13 +4600,6 @@ impl Render for WorkspaceView {
             });
         });
 
-        let view_toggle = cx.entity().clone();
-        let on_toggle_drawer = Arc::new(move |_window: &mut Window, cx: &mut App| {
-            view_toggle.update(cx, |this, cx| {
-                this.toggle_drawer(cx);
-            });
-        });
-
         let view_toggle_root = cx.entity().clone();
         let on_toggle_root =
             Arc::new(move |root_idx: usize, _window: &mut Window, cx: &mut App| {
@@ -4678,7 +4660,7 @@ impl Render for WorkspaceView {
             },
         );
 
-        let show_drawer = self.state.drawer_open || self.drawer_closing;
+        let show_drawer = self.state.drawer_open || self.drawer_progress > 0.0;
         let drawer_w = self.state.preferences.drawer_width;
         let is_drawer_closing = self.drawer_closing;
 
@@ -4733,7 +4715,7 @@ impl Render for WorkspaceView {
                     if event.pressed_button == Some(MouseButton::Left) {
                         let w = this.workspace_width;
                         let x = f32::from(event.position.x);
-                        let left_offset = if this.state.drawer_open { this.state.preferences.drawer_width } else { 0.0 };
+                        let left_offset = this.visible_drawer_width();
                         let avail_w = (w - left_offset).max(100.0);
                         let offset_x = (x - left_offset).max(0.0);
                         this.split_ratio = (offset_x / avail_w).clamp(0.20, 0.80);
@@ -5028,12 +5010,14 @@ impl Render for WorkspaceView {
                 el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
             })
             .text_color(theme.text_primary)
-            // 1. Left Drawer (Files & TOC) with Bidirectional 180ms Animation
+            // 1. Left drawer: reveal its fixed-width contents without fading them.
             .when(show_drawer, |body| {
                 let on_select_heading_drawer = on_select_heading.clone();
                 body.child(
                     div()
-                        .id(if is_drawer_closing { "animated_drawer_closing" } else { "animated_drawer_opening" })
+                        .id("animated_drawer")
+                        .w(px(self.visible_drawer_width()))
+                        .flex_shrink_0()
                         .h_full()
                         .overflow_hidden()
                         .child(
@@ -5157,11 +5141,6 @@ impl Render for WorkspaceView {
                                         rename_input: self.rename_input.clone().filter(|_| self.is_renaming && self.rename_in_sidebar),
                                         on_select_directory: Some(on_select_directory),
                                         on_cancel_rename: Some(on_cancel_rename),
-                                        collapse_shortcut_hint: crate::actions::shortcut_display_for_action(
-                                            &self.state.preferences,
-                                            zmark_core::config::ShortcutActionId::ToggleDrawer,
-                                            os,
-                                        ),
                                         switch_tab_shortcut_hint: crate::actions::shortcut_display_for_action(
                                             &self.state.preferences,
                                             zmark_core::config::ShortcutActionId::ToggleSidebarTab,
@@ -5198,23 +5177,15 @@ impl Render for WorkspaceView {
                                         on_new_draft,
                                         on_select_heading_drawer,
                                         on_open_folder,
-                                        on_toggle_drawer,
                                     )
                                 }),
-                        )
-                        .with_animation(
-                            if is_drawer_closing { "drawer_slide_out" } else { "drawer_slide_in" },
-                            Animation::new(std::time::Duration::from_millis(180)).with_easing(ease_in_out),
-                            move |el, delta| {
-                                let factor = if is_drawer_closing { 1.0 - delta } else { delta };
-                                el.w(px(drawer_w * factor)).opacity(factor.clamp(0.0, 1.0))
-                            },
                         ),
                 )
             })
             // 2. Center Content Canvas (Seamless edge-to-edge surface with integrated 38px header)
             .child(
                 div()
+                    .id("workspace_canvas")
                     .flex_1()
                     .min_w(px(0.))
                     .min_h(px(0.))
@@ -5931,7 +5902,7 @@ impl Render for WorkspaceView {
                             })
                     )
                     // Sidebar resize handle: a 6px hit zone straddling the drawer's right border.
-                    .when(self.state.drawer_open && !is_drawer_closing, |root| {
+                    .when(self.state.drawer_open && !is_drawer_closing && self.drawer_progress == 1.0, |root| {
                         root.child(
                             div()
                                 .id("drawer_resize_handle")
@@ -5967,6 +5938,30 @@ impl Render for WorkspaceView {
                                 ),
                         )
                     })
+                    // A single toggle survives both states, keeping its position,
+                    // hit target and hover state throughout the transition.
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(adaptive_header_padding(cfg!(target_os = "macos"), is_fullscreen, false)))
+                            .top(px(5.))
+                            .child(render_icon_button(
+                                "btn_toggle_drawer",
+                                crate::actions::label_with_shortcut(
+                                    if self.state.drawer_open && !is_drawer_closing { strings.collapse_sidebar } else { strings.directory_drawer },
+                                    &self.state.preferences,
+                                    zmark_core::config::ShortcutActionId::ToggleDrawer,
+                                    cx.platform_info().os,
+                                ),
+                                false,
+                                theme,
+                                render_sidebar_icon(theme.text_muted),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_drawer(cx);
+                                }),
+                            )),
+                    )
                     .when(self.lightbox.is_open, |root| {
                         let sharp = self.lightbox_sharp.as_ref().map(|(image, _)| image.clone())
                             .or_else(|| self.lightbox_local_image.as_ref().and_then(|image| image.render.clone()));

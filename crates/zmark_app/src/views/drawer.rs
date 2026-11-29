@@ -49,7 +49,6 @@ pub struct DrawerSearchParams {
     pub rename_input: Option<Entity<SearchInput>>,
     pub on_select_directory: Option<Arc<dyn Fn(&PathBuf, bool, &mut Window, &mut App)>>,
     pub on_cancel_rename: Option<Arc<dyn Fn(&mut Window, &mut App)>>,
-    pub collapse_shortcut_hint: Option<String>,
     pub switch_tab_shortcut_hint: Option<String>,
     pub new_draft_shortcut_hint: Option<String>,
 }
@@ -79,12 +78,10 @@ pub fn render_drawer_with_search(
     on_new_draft: Arc<dyn Fn(&mut Window, &mut App)>,
     on_select_heading: Arc<dyn Fn(usize, &mut Window, &mut App)>,
     on_open_folder: Arc<dyn Fn(&mut Window, &mut App)>,
-    on_toggle_drawer: Arc<dyn Fn(&mut Window, &mut App)>,
 ) -> impl IntoElement {
     let t1 = on_select_tab.clone();
     let t2 = on_select_tab.clone();
     let t_folder = on_open_folder.clone();
-    let t_toggle = on_toggle_drawer.clone();
     let new_file = search.on_new_file.clone();
     let new_outline = search.on_new_outline.clone();
     let new_directory = search.selected_directory.clone().filter(|p| p.is_dir())
@@ -94,10 +91,11 @@ pub fn render_drawer_with_search(
     let is_macos = cfg!(target_os = "macos");
     let drawer_header_pl = crate::views::workspace::adaptive_header_padding(is_macos, is_fullscreen, false);
     // Both the drawer frame and its content own a 1px right border. Reserve
-    // the trailing gutter before sizing four controls around the traffic lights.
+    // the trailing gutter and the fixed 28px workspace toggle before sizing
+    // the other three controls around the traffic lights.
     let header_room = (drawer_width - 2.0 - drawer_header_pl - 8.0).max(0.0);
     let header_gap = ((header_room - 4.0 * 28.0) / 3.0).clamp(2.0, 6.0);
-    let header_button = ((header_room - 3.0 * header_gap) / 4.0).clamp(0.0, 28.0);
+    let header_button = ((header_room - 28.0 - 3.0 * header_gap) / 3.0).clamp(0.0, 28.0);
 
     let is_searching = !search.search_query.is_empty();
 
@@ -265,18 +263,8 @@ pub fn render_drawer_with_search(
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(header_gap))
-                        .child(render_icon_btn(
-                            "drawer_collapse_btn",
-                            &match &search.collapse_shortcut_hint {
-                                Some(hint) => format!("{} ({hint})", strings.collapse_sidebar),
-                                None => strings.collapse_sidebar.to_string(),
-                            },
-                            "icons/panel-left.svg",
-                            false,
-                            theme,
-                            header_button,
-                            move |_, window, cx| t_toggle(window, cx),
-                        ))
+                        // The workspace paints the toggle above both panes.
+                        .child(div().size(px(28.)).flex_shrink_0())
                         .child(
                             div()
                                 .relative()
