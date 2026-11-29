@@ -1408,9 +1408,9 @@ impl WorkspaceView {
                                         && cursor.1 <= r.visual.char_start + r.visual.char_len
                                 })
                                 .map(|r| {
-                                    let height = (f32::from(r.bounds.size.height) / line_height
-                                        * 1.12)
-                                        .min(f32::from(r.bounds.size.height));
+                                    // Follow the rendered row, including heading scaling,
+                                    // leaving a small, balanced gap above and below.
+                                    let height = f32::from(r.bounds.size.height) * 0.9;
                                     Bounds::new(
                                         point(
                                             r.bounds.left()
