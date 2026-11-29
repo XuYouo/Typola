@@ -3723,7 +3723,7 @@ impl WorkspaceView {
                     .min_w(px(0.))
                     // With tabs the group takes all the room left of the tools, so the
                     // tab bar always reaches them however wide they are.
-                    .when(is_renaming || show_tabs, |el| el.flex_1())
+                    .when(is_renaming || show_tabs || self.find.open, |el| el.flex_1())
                     .when(!drawer_open, |el| {
                         el.child(render_icon_button(
                             "btn_expand_drawer",
@@ -3922,12 +3922,17 @@ impl WorkspaceView {
                                     ))
                                 },
                             )
-                            .child(render_animated_icon_button(
+                            .when(self.find.open, |el| {
+                                let canvas_width = viewport_w - if drawer_open { self.state.preferences.drawer_width } else { 0. };
+                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - 160.).clamp(180., 360.);
+                                el.child(self.render_find(find_width, cx))
+                            })
+                            .child(div().debug_selector(|| "btn_find".into()).child(render_animated_icon_button(
                                 "btn_find", tip_find, theme,
                                 svg().path("icons/search.svg").size(px(16.)).text_color(theme.text_muted),
                                 reduce_motion, 0,
-                                cx.listener(|this, _,window,cx| this.open_find(window,cx)),
-                            ))
+                                cx.listener(|this, _,window,cx| this.toggle_find(window,cx)),
+                            )))
                             .child(render_animated_icon_button(
                                 "btn_export",
                                 tip_export,
@@ -5226,7 +5231,6 @@ impl Render for WorkspaceView {
                         reduce_motion,
                         cx,
                     ))
-                    .when(self.find.open, |el| el.child(self.render_find(window, cx)))
                     // Error Feedback Banner
                     .when_some(self.error_banner.clone(), |el, err_msg| {
                         el.child(

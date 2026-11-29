@@ -36,23 +36,65 @@ fn source_window<'a>(
 }
 
 #[gpui::test]
-fn find_results_scroll_independently_and_click_keeps_the_selected_match(cx: &mut gpui::TestAppContext) {
-    let text = (0..80).map(|index| format!("match {index}")).collect::<Vec<_>>().join("\n");
-    let (view, cx) = source_window(cx, &text);
+fn find_expands_left_of_toolbar_button_without_moving_the_document(cx: &mut gpui::TestAppContext) {
+    let (view, cx) = source_window(cx, "match first\nmatch second");
+    let top = view.read_with(cx, |ws, _| ws.source_rows.lock().unwrap()[0].bounds.top());
+    let button = cx.debug_bounds("btn_find").unwrap();
+    cx.simulate_click(button.center(), Modifiers::none());
+    draw(cx);
+    let bar = cx.debug_bounds("file_find_bar").unwrap();
+    let button = cx.debug_bounds("btn_find").unwrap();
+    assert!(bar.right() <= button.left());
+    assert!((f32::from(bar.center().y - button.center().y)).abs() <= 1.);
+    assert_eq!(view.read_with(cx, |ws, _| ws.source_rows.lock().unwrap()[0].bounds.top()), top);
+    cx.simulate_input("match");
+    draw(cx);
+    let next = cx.debug_bounds("find_next").unwrap();
+    cx.simulate_click(next.center(), Modifiers::none());
+    draw(cx);
+    assert_eq!(view.read_with(cx, |ws, _| ws.state.editor.cursor().0), 1);
+    assert_eq!(view.read_with(cx, |ws, _| ws.state.editor.selected_text().unwrap()), "match");
+    cx.simulate_click(button.center(), Modifiers::none());
+    draw(cx);
+    assert!(cx.debug_bounds("file_find_bar").is_none());
+    assert_eq!(view.read_with(cx, |ws, _| ws.state.editor.to_text()), "match first\nmatch second");
+}
+
+#[gpui::test]
+fn outline_uses_shared_find_controls_and_restores_nodes_on_escape(cx: &mut gpui::TestAppContext) {
+    use zmark_core::outliner::{Node, Outline};
+    let (view, cx) = source_window(cx, "");
+    cx.update(|window, cx| view.update(cx, |ws, cx| {
+        let mut outline = Outline::new();
+        outline.nodes = vec![Node::new(0, "match first"), Node::new(0, "match second"), Node::new(0, "other")];
+        outline.nodes[2].note = "only in note".into();
+        ws.state.new_outline("outline.md", outline);
+        ws.on_document_swapped(Some(window), cx);
+        cx.notify();
+    }));
+    draw(cx);
+    let original = view.read_with(cx, |ws, _| ws.state.doc().outline.clone().unwrap());
     cx.simulate_keystrokes("secondary-f");
     cx.simulate_input("match");
     draw(cx);
-    let first = cx.debug_bounds("find_result_0").unwrap();
-    let before = view.read_with(cx, |ws, _| ws.state.editor.cursor());
-    cx.simulate_event(gpui::ScrollEvent { position: first.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-100.))),
-        modifiers: Modifiers::none(), touch_phase: gpui::TouchPhase::Moved, source: gpui::ScrollSource::Pointer });
+    assert!(cx.debug_bounds("file_find_bar").is_some());
+    let first = cx.debug_bounds("outline_find_current").unwrap();
+    cx.simulate_keystrokes("enter");
     draw(cx);
-    assert_eq!(view.read_with(cx, |ws, _| ws.state.editor.cursor()), before, "wheel on results must not edit or jump source");
-    let later = cx.debug_bounds("find_result_6").expect("scroll exposes later result");
-    cx.simulate_click(later.center(), Modifiers::none());
+    let second = cx.debug_bounds("outline_find_current").unwrap();
+    assert!(second.top() > first.top());
+    cx.simulate_keystrokes("shift-enter");
     draw(cx);
-    assert_eq!(view.read_with(cx, |ws, _| ws.state.editor.cursor().0), 6);
-    assert_eq!(view.read_with(cx, |ws, _| ws.state.editor.selected_text().unwrap()), "match");
+    assert_eq!(cx.debug_bounds("outline_find_current").unwrap(), first);
+    cx.simulate_keystrokes("secondary-a");
+    cx.simulate_input("only in note");
+    draw(cx);
+    assert!(cx.debug_bounds("outline_find_current").is_some(), "notes participate in shared find");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("file_find_bar").is_none());
+    assert!(cx.debug_bounds("outline_find_current").is_none());
+    assert_eq!(view.read_with(cx, |ws, _| ws.state.doc().outline.clone().unwrap()), original);
 }
 
 #[gpui::test]
