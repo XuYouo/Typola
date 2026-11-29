@@ -3904,8 +3904,8 @@ impl WorkspaceView {
                             )
                             .when(self.find.open, |el| {
                                 let canvas_width = viewport_w - self.visible_drawer_width();
-                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - 160.).clamp(180., 360.);
-                                el.child(self.render_find(find_width, cx))
+                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - 160.).clamp(180., 296.);
+                                el.child(self.render_find(find_width, window, cx))
                             })
                             .child(div().debug_selector(|| "btn_find".into()).child(render_animated_icon_button(
                                 "btn_find", tip_find, theme,

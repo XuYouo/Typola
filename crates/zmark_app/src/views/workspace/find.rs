@@ -298,10 +298,21 @@ impl WorkspaceView {
         }
     }
 
-    pub(super) fn render_find(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_find(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = &self.state.theme;
         let strings = self.state.strings;
         let count = self.find.count();
+        let has_query = !self.find.query.is_empty();
+        let focused = self
+            .find
+            .input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
         let mut bar = div()
             .id("file_find_bar")
             .debug_selector(|| "file_find_bar".into())
@@ -309,11 +320,12 @@ impl WorkspaceView {
             .w(px(width))
             .min_w_0()
             .h(px(28.))
-            .px_2()
+            .pl(px(12.))
+            .pr(px(4.))
             .flex()
             .items_center()
-            .gap_1()
-            .rounded(px(7.))
+            .gap(px(2.))
+            .rounded_full()
             // The wallpaper already supplies blur and tint behind the header.
             .bg(if self.wallpaper_enabled() {
                 theme.surface.opacity(0.16)
@@ -321,7 +333,10 @@ impl WorkspaceView {
                 theme.hover_bg()
             })
             .border_1()
-            .border_color(theme.text_muted.opacity(0.18))
+            .border_color(gpui::transparent_black())
+            .when(focused, |el| {
+                el.border_color(theme.text_primary.opacity(0.08))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if let Some(input) = &self.find.input {
             bar = bar.child(
@@ -331,27 +346,27 @@ impl WorkspaceView {
                     .child(crate::views::drawer::render_input(input, false)),
             );
         }
-        bar = bar.child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(11.))
-                .text_color(theme.text_muted)
-                .child(format!(
-                    "{} / {}",
-                    if count == 0 { 0 } else { self.find.current + 1 },
-                    count
-                )),
-        );
+        if has_query {
+            let position = if count == 0 { 0 } else { self.find.current + 1 };
+            bar = bar.child(
+                div()
+                    .flex_shrink_0()
+                    .mx(px(3.))
+                    .text_size(px(11.))
+                    .text_color(theme.text_muted)
+                    .child(format!("{position} / {count}")),
+            );
+        }
         for (id, icon, label, action) in [
             (
                 "find_previous",
-                "icons/arrow-up.svg",
+                "icons/chevron-up.svg",
                 format!("{} · ↑ / Shift+Enter", strings.find_previous),
                 0,
             ),
             (
                 "find_next",
-                "icons/arrow-down.svg",
+                "icons/chevron-down.svg",
                 format!("{} · ↓ / Enter", strings.find_next),
                 1,
             ),
@@ -362,6 +377,9 @@ impl WorkspaceView {
                 2,
             ),
         ] {
+            if !has_query && action != 2 {
+                continue;
+            }
             let enabled = action == 2 || count > 0;
             bar = bar.child(
                 div()
@@ -372,9 +390,10 @@ impl WorkspaceView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .rounded_full()
                     .when(enabled, |el| {
-                        el.cursor_pointer().hover(|s| s.bg(theme.hover_bg()))
+                        el.cursor_pointer()
+                            .hover(|s| s.bg(theme.text_primary.opacity(0.08)))
                     })
                     .tooltip(move |_, cx| {
                         cx.new(|_| TooltipView {
