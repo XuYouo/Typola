@@ -118,7 +118,8 @@ impl SettingsColors for ThemeColors {
     }
 }
 
-pub struct SettingsWindowView {
+pub struct SettingsPage {
+    pub(super) focus_handle: FocusHandle,
     pub workspace: WeakEntity<WorkspaceView>,
     pub current_tab: SettingsTab,
     pub preferences: Preferences,
@@ -143,54 +144,44 @@ pub struct SettingsWindowView {
     wallpaper_ui: wallpaper::WallpaperSettings,
 }
 
-impl SettingsWindowView {
+impl SettingsPage {
     pub fn new(
-        workspace: WeakEntity<WorkspaceView>,
-        current_tab: SettingsTab,
-        preferences: Preferences,
-        theme: ThemeColors,
-        strings: &'static I18nStrings,
+        workspace: &Entity<WorkspaceView>,
+        source: &WorkspaceView,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(ws) = workspace.upgrade() {
-            cx.observe(&ws, |this, ws, cx| {
-                let ws_ref = ws.read(cx);
-                if this.preferences.font_family != ws_ref.state.preferences.font_family
-                    || this.preferences.code_font_family != ws_ref.state.preferences.code_font_family {
-                    this.font_selects = None;
-                    this.font_select_subs.clear();
-                }
-                this.preferences = ws_ref.state.preferences.clone();
-                this.current_tab = ws_ref.state.settings_tab;
-                this.theme = ws_ref.state.theme.clone();
-                this.strings = ws_ref.state.strings;
-                this.update_status = ws_ref.update_status.clone();
-                this.update_enabled = ws_ref.update_config.enabled;
-                this.update_reason = ws_ref.update_config.disabled_reason.clone();
-                cx.notify();
-            })
-            .detach();
-        }
-        let (update_status, update_enabled, update_reason) = workspace
-            .upgrade()
-            .map(|ws| {
-                let ws = ws.read(cx);
-                (
-                    ws.update_status.clone(),
-                    ws.update_config.enabled,
-                    ws.update_config.disabled_reason.clone(),
-                )
-            })
-            .unwrap_or((UpdateStatus::Idle, false, None));
+        cx.observe(workspace, |this, ws, cx| {
+            let ws_ref = ws.read(cx);
+            if this.current_tab == SettingsTab::Shortcuts && ws_ref.state.settings_tab != SettingsTab::Shortcuts {
+                this.stop_recording_shortcut();
+                this.shortcut_conflict = None;
+                this.shortcut_notice = None;
+            }
+            if this.preferences.font_family != ws_ref.state.preferences.font_family
+                || this.preferences.code_font_family != ws_ref.state.preferences.code_font_family {
+                this.font_selects = None;
+                this.font_select_subs.clear();
+            }
+            this.preferences = ws_ref.state.preferences.clone();
+            this.current_tab = ws_ref.state.settings_tab;
+            this.theme = ws_ref.state.theme.clone();
+            this.strings = ws_ref.state.strings;
+            this.update_status = ws_ref.update_status.clone();
+            this.update_enabled = ws_ref.update_config.enabled;
+            this.update_reason = ws_ref.update_config.disabled_reason.clone();
+            cx.notify();
+        })
+        .detach();
         Self {
-            workspace,
-            current_tab,
-            preferences,
-            theme,
-            strings,
-            update_status,
-            update_enabled,
-            update_reason,
+            focus_handle: cx.focus_handle(),
+            workspace: workspace.downgrade(),
+            current_tab: source.state.settings_tab,
+            preferences: source.state.preferences.clone(),
+            theme: source.state.theme.clone(),
+            strings: source.state.strings,
+            update_status: source.update_status.clone(),
+            update_enabled: source.update_config.enabled,
+            update_reason: source.update_config.disabled_reason.clone(),
             editing_custom_dark: None,
             resolved_effective_dark: false,
             custom_syntax_expanded: false,
@@ -509,7 +500,7 @@ impl SettingsWindowView {
     }
 }
 
-impl Render for SettingsWindowView {
+impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_sys_dark = matches!(
             window.appearance(),
@@ -579,9 +570,9 @@ impl Render for SettingsWindowView {
         };
 
         let workspace_for_welcome = self.workspace.clone();
-        let on_restore_welcome = move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+        let on_restore_welcome = move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
             if let Some(ws) = workspace_for_welcome.upgrade() {
-                ws.update(cx, |ws, cx| ws.restore_welcome_guide(cx));
+                ws.update(cx, |ws, cx| ws.restore_welcome_guide(window, cx));
             }
         };
 
@@ -832,7 +823,11 @@ impl Render for SettingsWindowView {
             });
         });
 
+        let show_caption = cfg!(target_os = "windows") && !window.is_fullscreen();
         div()
+            .id("settings_page")
+            .debug_selector(|| "settings_page".into())
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
             .bg(theme.bg)
@@ -856,11 +851,23 @@ impl Render for SettingsWindowView {
                     .border_r_1()
                     .border_color(theme.border)
                     .bg(theme.bg)
-                    .pt(px(36.))
                     .px_2()
                     .pb_2()
                     .flex()
                     .flex_col()
+                    .child(div().h(px(36.)).flex_shrink_0()
+                        .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| {
+                            el.ml(px(76.)).window_control_area(WindowControlArea::Drag)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                        }))
+                    .child(div().pb_2().mb_2().border_b_1().border_color(theme.border)
+                        .child(render_nav_item(
+                            strings.back_to_main, "icons/arrow-left.svg", false, &theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.stop_recording_shortcut();
+                                let _ = this.workspace.update(cx, |ws, cx| ws.close_settings(window, cx));
+                            }),
+                        ).debug_selector(|| "settings_back".into())))
                     .child(div().relative().flex().flex_col().gap_1()
                     .child(crate::views::slide_thumb::SlideThumb::new(
                         "settings_nav_thumb",
@@ -932,7 +939,7 @@ impl Render for SettingsWindowView {
                     .flex_1()
                     .h_full()
                     .p_6()
-                    .when(cfg!(target_os = "windows"), |el| el.pt(px(36.)))
+                    .when(show_caption, |el| el.pt(px(36.)))
                     .bg(theme.surface)
                     .overflow_y_scroll()
                     // About keeps the title's space (so content starts at the same
@@ -1084,7 +1091,7 @@ impl Render for SettingsWindowView {
                         .into_any_element(),
                     }),
             )
-            .when(cfg!(target_os = "windows"), |el| {
+            .when(show_caption, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1111,11 +1118,12 @@ fn render_nav_item<F>(
     active: bool,
     theme: &ThemeColors,
     handler: F,
-) -> impl IntoElement
+) -> Stateful<Div>
 where
-    F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let base = div()
+        .id(icon_path)
         .px_2p5()
         .h(px(32.))
         .rounded(px(tk::RADIUS))
@@ -1124,7 +1132,7 @@ where
         .items_center()
         .gap_2()
         .text_size(px(tk::TEXT_LABEL))
-        .on_mouse_down(MouseButton::Left, handler);
+        .on_click(handler);
 
     let icon_color = if active {
         theme.selection_text()

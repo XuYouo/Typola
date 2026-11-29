@@ -56,16 +56,13 @@ fn explicit_open_accepts_utf8_text_and_unknown_extensions_but_not_binary() {
 #[gpui::test]
 fn settings_click_persists_only_the_workspace_owned_preferences(cx: &mut gpui::TestAppContext) {
     use gpui::{AppContext, Modifiers};
-    use zmark_app::{state::{AppState, SettingsTab}, views::{settings::SettingsWindowView, workspace::WorkspaceView}};
+    use zmark_app::{state::AppState, views::{settings::SettingsPage, workspace::WorkspaceView}};
     use zmark_core::{config::{Preferences, ThemeMode}, document::Document};
     let mut fixture = None;
     let (_root, cx) = cx.add_window_view(|window, cx| {
         let workspace = cx.new(|cx| WorkspaceView::new(AppState::new_isolated(Document::new_scratch()), cx));
-        let state = &workspace.read(cx).state;
-        let preferences = state.preferences.clone();
-        let theme = state.theme.clone();
-        let strings = state.strings;
-        let settings = cx.new(|cx| SettingsWindowView::new(workspace.downgrade(), SettingsTab::Appearance, preferences, theme, strings, cx));
+        let strings = workspace.read(cx).state.strings;
+        let settings = workspace.update(cx, |ws, cx| cx.new(|cx| SettingsPage::new(&workspace, ws, cx)));
         let root = gpui_component::Root::new(settings.clone(), window, cx);
         fixture = Some((workspace, settings, strings.theme_dark));
         root
@@ -79,6 +76,47 @@ fn settings_click_persists_only_the_workspace_owned_preferences(cx: &mut gpui::T
     assert_eq!(workspace.read_with(cx, |ws, _| ws.state.preferences.theme), ThemeMode::Dark);
     assert_eq!(settings.read_with(cx, |settings, _| settings.preferences.theme), ThemeMode::Dark);
     assert_eq!(Preferences::load_or_default_from_path(&path).theme, ThemeMode::Dark);
+}
+
+#[gpui::test]
+fn settings_round_trip_preserves_the_document_in_one_window(cx: &mut gpui::TestAppContext) {
+    use gpui::{AppContext, Modifiers};
+    use zmark_app::{state::AppState, views::workspace::WorkspaceView};
+    use zmark_core::document::Document;
+
+    let mut fixture = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let mut state = AppState::new_isolated(Document::new_scratch_with_text("first line".into()));
+        state.editor.set_cursor(0, 5);
+        state.editor.insert_text("!");
+        let workspace = cx.new(|cx| WorkspaceView::new(state, cx));
+        window.focus(&workspace.read(cx).focus_handle.clone(), cx);
+        fixture = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let workspace = fixture.unwrap();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let before = workspace.read_with(cx, |ws, _| (ws.state.active.clone(), ws.state.editor.clone()));
+    let open = cx.debug_bounds("btn_settings").unwrap();
+    cx.simulate_click(open.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        assert_eq!(cx.windows().len(), 1);
+    });
+    let back = cx.debug_bounds("settings_back").unwrap();
+    assert!(cx.debug_bounds("btn_settings").is_none());
+    cx.simulate_click(back.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let ws = workspace.read(cx);
+        assert_eq!(ws.state.active, before.0);
+        assert_eq!(ws.state.editor, before.1);
+        assert!(ws.focus_handle.is_focused(window));
+    });
+    assert!(cx.debug_bounds("settings_page").is_none());
+    assert!(cx.debug_bounds("btn_settings").is_some());
 }
 
 #[test]
@@ -145,7 +183,7 @@ fn toggle_sidebar_tab_expands_and_cycles_via_default_and_custom_shortcut(
     use zmark_app::{
         actions,
         state::{AppState, DrawerTab, SettingsTab},
-        views::{settings::SettingsWindowView, workspace::WorkspaceView},
+        views::{settings::SettingsPage, workspace::WorkspaceView},
     };
     use zmark_core::{
         config::{Preferences, ShortcutActionId},
@@ -158,25 +196,10 @@ fn toggle_sidebar_tab_expands_and_cycles_via_default_and_custom_shortcut(
         state.drawer_open = false;
         state.drawer_tab = DrawerTab::Files;
         let workspace = cx.new(|cx| WorkspaceView::new(state, cx));
-        let (focus_handle, prefs, theme, strings) = {
-            let ws_ref = workspace.read(cx);
-            (
-                ws_ref.focus_handle.clone(),
-                ws_ref.state.preferences.clone(),
-                ws_ref.state.theme.clone(),
-                ws_ref.state.strings,
-            )
-        };
-        window.focus(&focus_handle, cx);
-        let settings = cx.new(|cx| {
-            SettingsWindowView::new(
-                workspace.downgrade(),
-                SettingsTab::Shortcuts,
-                prefs,
-                theme,
-                strings,
-                cx,
-            )
+        window.focus(&workspace.read(cx).focus_handle.clone(), cx);
+        let settings = workspace.update(cx, |ws, cx| {
+            ws.state.set_settings_tab(SettingsTab::Shortcuts);
+            cx.new(|cx| SettingsPage::new(&workspace, ws, cx))
         });
         let root = gpui_component::Root::new(workspace.clone(), window, cx);
         fixture = Some((workspace, settings));

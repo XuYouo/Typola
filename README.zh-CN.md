@@ -82,7 +82,7 @@ flowchart LR
 ZMark/
 ├── crates/
 │   ├── zmark_core/        # Markdown AST 与行锚点、HTML 导出、Mermaid、syntect、i18n、配置持久化
-│   ├── zmark_app/         # GPUI 桌面工作台、实时编辑、侧栏与大纲、灯箱与设置窗口
+│   ├── zmark_app/         # GPUI 桌面工作台、实时编辑、侧栏与大纲、灯箱与设置页
 │   └── release_tool/      # 发行打包与签名更新清单工具
 ├── vendor/
 │   └── rusty-mermaid-diagrams/  # 修复 Mermaid 非 ASCII / 中文字符切片越界问题的本地补丁
@@ -112,6 +112,8 @@ ZMark/
 
 ## 默认快捷键速查
 
+设置在主窗口内打开。点击设置左栏顶部的「返回主页面」，即可回到刚才的文档。
+
 以下所有操作均可在应用内「**设置 → 快捷键**」中点击按钮重新录制（`Backspace` 清空、`Esc` 取消，支持冲突替换）：
 
 | 操作 | macOS | Windows / Linux |
@@ -125,7 +127,7 @@ ZMark/
 | 展开 / 收起侧栏 | `Cmd+Shift+B` | `Ctrl+Shift+B` |
 | 切换文件夹与文档大纲 | `Cmd+Shift+O` | `Ctrl+Shift+O` |
 | 撤销侧栏移除（5 秒内） | `Cmd+Option+Z` | `Ctrl+Alt+Z` |
-| 打开设置窗口 | `Cmd+,` | `Ctrl+,` |
+| 打开设置页 | `Cmd+,` | `Ctrl+,` |
 | 当前文档内查找 | `Cmd+F` | `Ctrl+F` |
 | 下一个 / 上一个匹配 | `Cmd+G` / `Cmd+Shift+G`（或 `F3` / `Shift+F3`） | `Ctrl+G` / `Ctrl+Shift+G`（或 `F3` / `Shift+F3`） |
 | 加粗（Markdown） | `Cmd+B` | `Ctrl+B` |

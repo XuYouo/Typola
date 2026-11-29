@@ -115,6 +115,8 @@ Download installers directly from [GitHub Releases](https://github.com/271619054
 
 ## Default Keyboard Shortcuts
 
+Settings opens in the main window. Select **Back to workspace** at the top of the settings sidebar to return to your document.
+
 Every shortcut below can be inspected and rebound interactively in **Settings → Shortcuts** (click any key pill to record, `Backspace` to clear, `Esc` to cancel):
 
 | Action | macOS | Windows / Linux |

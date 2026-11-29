@@ -16,7 +16,7 @@ use crate::views::editor::render_editor_pane;
 use crate::views::lightbox::{render_lightbox, LightboxState};
 use crate::updater::{PreparedUpdate, UpdateConfig, UpdateStatus};
 use crate::views::preview::PreviewScrollState;
-use crate::views::settings::SettingsWindowView;
+use crate::views::settings::SettingsPage;
 
 mod source;
 mod find;
@@ -184,8 +184,7 @@ pub struct WorkspaceView {
     drawer_close_task: Option<Task<()>>,
     drawer_transition: gpui_base::motion::TransitionState<f32>,
     drawer_progress: f32,
-    pub settings_window: Option<WindowHandle<gpui_component::Root>>,
-    settings_window_opening: bool,
+    settings_page: Option<(Entity<SettingsPage>, FocusHandle)>,
     pub copied_code_hash: Option<(u64, std::time::Instant)>,
     pub last_scroll_origin: Option<(ScrollOrigin, std::time::Instant)>,
     pub lightbox: LightboxState,
@@ -390,8 +389,7 @@ impl WorkspaceView {
             drawer_close_task: None,
             drawer_transition: Default::default(),
             drawer_progress,
-            settings_window: None,
-            settings_window_opening: false,
+            settings_page: None,
             copied_code_hash: None,
             last_scroll_origin: None,
             lightbox: LightboxState::new(),
@@ -2054,6 +2052,9 @@ impl WorkspaceView {
     /// A new document starts from a preview scrolled to the top, parsing only if needed.
     /// Reclaims GPU texture memory by dropping any active HiDPI lightbox image.
     pub fn on_document_swapped(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        if let Some((_, previous_focus)) = &mut self.settings_page {
+            *previous_focus = self.focus_handle.clone();
+        }
         // The open block belongs to the outgoing document.
         self.discard_block_edit();
         self.release_hidden_diagrams = true;
@@ -2688,58 +2689,21 @@ impl WorkspaceView {
             || self.state.pending_remove_root.is_some()
     }
 
-    pub fn open_settings_window(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window_opening || self.workspace_shortcut_blocked() { return; }
-        if let Some(existing) = &self.settings_window {
-            if existing
-                .update(cx, |_, window, _| {
-                    window.activate_window();
-                })
-                .is_ok()
-            {
-                return;
-            }
-        }
-        self.settings_window = None;
-        self.settings_window_opening = true;
-        let workspace = cx.entity().clone();
-        let ws = cx.entity().downgrade();
-        let preferences = self.state.preferences.clone();
-        let theme = self.state.theme.clone();
-        let strings = self.state.strings;
-        let current_tab = self.state.settings_tab;
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_page.is_some() || self.workspace_shortcut_blocked() { return; }
+        let workspace = cx.entity();
+        let page = cx.new(|cx| SettingsPage::new(&workspace, self, cx));
+        let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus_handle.clone());
+        window.focus(&page.read(cx).focus_handle.clone(), cx);
+        self.settings_page = Some((page, previous_focus));
+        cx.notify();
+    }
 
-        cx.defer(move |cx| {
-            let bounds = Bounds::centered(None, size(px(680.), px(540.)), cx);
-            let handle = cx.open_window(
-                WindowOptions {
-                    titlebar: crate::platform::auxiliary_titlebar_options(
-                        &format!("ZMark - {}", strings.settings),
-                        14.0,
-                    ),
-                    window_decorations: crate::platform::window_decorations(),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(|cx| {
-                        SettingsWindowView::new(ws, current_tab, preferences, theme, strings, cx)
-                    });
-                    cx.new(|cx| gpui_component::Root::new(view, window, cx))
-                },
-            );
-            let _ = workspace.update(cx, |this, cx| {
-                this.settings_window_opening = false;
-                match handle {
-                    Ok(h) => {
-                        this.settings_window = Some(h);
-                        let _ = h.update(cx, |_, window, _| window.activate_window());
-                    }
-                    Err(error) => this.error_banner = Some(format!("打开设置失败：{error}")),
-                }
-                cx.notify();
-            });
-        });
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, previous_focus)) = self.settings_page.take() {
+            window.focus(&previous_focus, cx);
+            cx.notify();
+        }
     }
 
     pub fn trigger_auto_save(&mut self, cx: &mut Context<Self>) {
@@ -3116,6 +3080,7 @@ impl WorkspaceView {
             }
         }
         if opened_file { self.on_document_swapped(Some(window), cx); }
+        self.close_settings(window, cx);
         self.drawer_close_task = None;
         self.drawer_closing = false;
         self.state.drawer_open = true;
@@ -3472,16 +3437,15 @@ impl WorkspaceView {
     /// Starts the restart flow. Dirty documents go through the existing close
     /// prompt; the actual swap happens only after they are all resolved.
     /// Settings > About > "Restore guide".
-    pub fn restore_welcome_guide(&mut self, cx: &mut Context<Self>) {
+    pub fn restore_welcome_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.state.restore_welcome() {
             Ok(()) => {
-                self.on_document_swapped(None, cx);
-                if let Some(handle) = self.window_handle {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                }
+                self.on_document_swapped(Some(window), cx);
+                window.activate_window();
             }
             Err(error) => self.error_banner = Some(error.to_string()),
         }
+        self.close_settings(window, cx);
         cx.notify();
     }
 
@@ -3554,7 +3518,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         let allow = self.state.handle_window_should_close();
-        self.on_document_swapped(window, cx);
+        let mut window = window;
+        self.on_document_swapped(window.as_deref_mut(), cx);
+        if !allow {
+            if let Some(window) = window { self.close_settings(window, cx); }
+        }
         cx.notify();
         allow
     }
@@ -3934,14 +3902,15 @@ impl WorkspaceView {
                                 }),
                             ))
                             .child(div().id("btn_settings")
+                                .debug_selector(|| "btn_settings".into())
                                 .tooltip(move |_, cx| { let text = tip_settings.clone(); cx.new(|_| TooltipView { text }).into() })
                                 .size(px(28.)).rounded(px(6.)).cursor_pointer()
                                 .flex().items_center().justify_center()
                                 .hover(|s| s.bg(theme.hover_bg()))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.open_settings_window(cx);
+                                    this.open_settings(window, cx);
                                 }))
                                 .child(render_settings_icon(theme.text_muted))),
                     ).into_any_element() }
@@ -4138,6 +4107,15 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hide_live_caret();
+        cx.set_reduce_motion(self.state.preferences.reduce_motion);
+        let locale = self.state.preferences.locale.resolve();
+        if let Some((_, tag, _)) = zmark_core::i18n::SupportedLocale::all().iter().find(|(candidate, _, _)| *candidate == locale) {
+            let tag = if *tag == "pt" { "pt-BR" } else { *tag };
+            if &*gpui_component::locale() != tag { gpui_component::set_locale(tag); }
+        }
+        if let Some((page, _)) = &self.settings_page {
+            return page.clone().into_any_element();
+        }
         self.refresh_find();
         self.state.view_mode = ViewMode::Source;
         if self.lightbox.is_open || self.lightbox_sharp.is_some() {
@@ -4187,7 +4165,6 @@ impl Render for WorkspaceView {
         self.state.update_appearance(is_sys_dark);
         self.state.theme.refresh_native_selection(window.is_window_active());
         crate::theme::sync_component_theme(&self.state.theme, cx);
-        cx.set_reduce_motion(self.state.preferences.reduce_motion);
         // Sample once per frame, before laying out either pane. Caller-owned
         // transition state preserves the current position on rapid reversals.
         self.drawer_progress = self.drawer_transition.sample(
@@ -4197,11 +4174,6 @@ impl Render for WorkspaceView {
             window,
             cx,
         ).value;
-        let locale = self.state.preferences.locale.resolve();
-        if let Some((_, tag, _)) = zmark_core::i18n::SupportedLocale::all().iter().find(|(candidate, _, _)| *candidate == locale) {
-            let tag = if *tag == "pt" { "pt-BR" } else { *tag };
-            if &*gpui_component::locale() != tag { gpui_component::set_locale(tag); }
-        }
         self.ensure_inputs(window, cx);
         // A newly mounted Input may not yet have a focus path when it takes focus.
         if !self.source_accepts_input(window, cx) {
@@ -4798,10 +4770,8 @@ impl Render for WorkspaceView {
                     this.toggle_sidebar_tab(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleSettings, _window, cx| {
-                if !this.workspace_shortcut_blocked() {
-                    this.open_settings_window(cx);
-                }
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                this.open_settings(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenFileDialog, _window, cx| {
                 if this.workspace_shortcut_blocked() {
@@ -6000,7 +5970,7 @@ impl Render for WorkspaceView {
             // the next interaction.
             window.request_animation_frame();
         }
-        root
+        root.into_any_element()
     }
 }
 

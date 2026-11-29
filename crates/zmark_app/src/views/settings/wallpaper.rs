@@ -12,7 +12,7 @@ pub(super) struct WallpaperSettings {
     notice: Option<String>,
 }
 
-impl SettingsWindowView {
+impl SettingsPage {
     fn apply_wallpaper_preferences(
         &mut self,
         mut preferences: WallpaperPreferences,

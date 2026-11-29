@@ -53,7 +53,12 @@ pub fn init(workspace: &Entity<WorkspaceView>, window: &Window, cx: &mut App) {
     let settings_workspace = workspace.downgrade();
     cx.on_action(move |_: &actions::ToggleSettings, cx| {
         if let Some(workspace) = settings_workspace.upgrade() {
-            cx.defer(move |cx| workspace.update(cx, |this, cx| this.open_settings_window(cx)));
+            cx.defer(move |cx| {
+                let _ = main_window.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    workspace.update(cx, |this, cx| this.open_settings(window, cx));
+                });
+            });
         }
     });
     let menu_workspace = workspace.downgrade();
@@ -61,36 +66,39 @@ pub fn init(workspace: &Entity<WorkspaceView>, window: &Window, cx: &mut App) {
         if let Some(workspace) = menu_workspace.upgrade() {
             let action = action.clone();
             cx.defer(move |cx| {
-                workspace.update(cx, |this, cx| {
-                    match &action.0 {
-                        Command::Settings(tab) => {
-                            this.state.set_settings_tab(*tab);
-                            this.open_settings_window(cx);
+                let _ = main_window.update(cx, |_, window, cx| {
+                    workspace.update(cx, |this, cx| {
+                        match &action.0 {
+                            Command::Settings(tab) => {
+                                this.state.set_settings_tab(*tab);
+                                window.activate_window();
+                                this.open_settings(window, cx);
+                            }
+                            Command::Theme(value) => this.state.set_theme_mode(*value),
+                            Command::Palette(value) => this.state.set_palette(value),
+                            Command::Locale(value) => this.state.set_locale(*value),
+                            Command::BodyFont(value) => this.state.set_body_font(value),
+                            Command::CodeFont(value) => this.state.set_code_font(value),
+                            Command::FontSize(value) => {
+                                this.state.preferences.font_size = *value;
+                                this.state.save_preferences();
+                            }
+                            Command::LineHeight(value) => this.state.set_line_height(*value),
+                            Command::ColumnWidth(value) => {
+                                this.state.set_column_width(*value);
+                                this.state.save_preferences();
+                            }
+                            Command::TabSize(value) => this.state.set_tab_size(*value),
+                            Command::AutoSave(value) => this.state.set_auto_save(*value),
+                            Command::SaveOnBlur(value) => this.state.set_auto_save_on_blur(*value),
+                            Command::LineNumbers(value) => this.state.set_show_line_numbers(*value),
+                            Command::TabBar(value) => this.state.set_show_tab_bar(*value),
+                            Command::ReduceMotion(value) => this.state.set_reduce_motion(*value),
+                            Command::CheckUpdates => this.check_for_updates(cx, true),
+                            Command::Welcome => this.restore_welcome_guide(window, cx),
                         }
-                        Command::Theme(value) => this.state.set_theme_mode(*value),
-                        Command::Palette(value) => this.state.set_palette(value),
-                        Command::Locale(value) => this.state.set_locale(*value),
-                        Command::BodyFont(value) => this.state.set_body_font(value),
-                        Command::CodeFont(value) => this.state.set_code_font(value),
-                        Command::FontSize(value) => {
-                            this.state.preferences.font_size = *value;
-                            this.state.save_preferences();
-                        }
-                        Command::LineHeight(value) => this.state.set_line_height(*value),
-                        Command::ColumnWidth(value) => {
-                            this.state.set_column_width(*value);
-                            this.state.save_preferences();
-                        }
-                        Command::TabSize(value) => this.state.set_tab_size(*value),
-                        Command::AutoSave(value) => this.state.set_auto_save(*value),
-                        Command::SaveOnBlur(value) => this.state.set_auto_save_on_blur(*value),
-                        Command::LineNumbers(value) => this.state.set_show_line_numbers(*value),
-                        Command::TabBar(value) => this.state.set_show_tab_bar(*value),
-                        Command::ReduceMotion(value) => this.state.set_reduce_motion(*value),
-                        Command::CheckUpdates => this.check_for_updates(cx, true),
-                        Command::Welcome => this.restore_welcome_guide(cx),
-                    }
-                    cx.notify();
+                        cx.notify();
+                    });
                 });
                 cx.refresh_windows();
             });
