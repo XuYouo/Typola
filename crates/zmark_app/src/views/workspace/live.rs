@@ -876,37 +876,7 @@ impl WorkspaceView {
             .editor_content_bounds
             .map_or(700., |b| f32::from(b.size.height));
         let offset = (-f32::from(scroll.offset().y)).max(0.);
-        // A reveal can jump beyond the previously measured viewport. Settle its
-        // visible heights before placing any rows, including empty table cells.
-        for _ in 0..3 {
-            let first = self
-                .live_editor
-                .tops
-                .partition_point(|y| *y < (offset - 200.).max(0.))
-                .saturating_sub(1);
-            let last = self
-                .live_editor
-                .tops
-                .partition_point(|y| *y < offset + viewport + 200.)
-                .min(self.live_editor.lines.len());
-            let mut changed = false;
-            for index in first..last {
-                let before = self.live_editor.heights[index];
-                self.live_editor.ensure_layout(
-                    index,
-                    width,
-                    font_size,
-                    line_height,
-                    &theme,
-                    window,
-                );
-                changed |= (before - self.live_editor.heights[index]).abs() > 0.1;
-            }
-            if !changed {
-                break;
-            }
-            self.live_editor.rebuild_tops();
-        }
+
         let first = self
             .live_editor
             .tops
@@ -969,6 +939,37 @@ impl WorkspaceView {
             }
         }
         let offset = (-f32::from(scroll.offset().y)).max(0.);
+        // A reveal can jump beyond the previously measured viewport. Settle its
+        // visible heights before placing any rows, including empty table cells.
+        for _ in 0..3 {
+            let first = self
+                .live_editor
+                .tops
+                .partition_point(|y| *y < (offset - 200.).max(0.))
+                .saturating_sub(1);
+            let last = self
+                .live_editor
+                .tops
+                .partition_point(|y| *y < offset + viewport + 200.)
+                .min(self.live_editor.lines.len());
+            let mut changed = false;
+            for index in first..last {
+                let before = self.live_editor.heights[index];
+                self.live_editor.ensure_layout(
+                    index,
+                    width,
+                    font_size,
+                    line_height,
+                    &theme,
+                    window,
+                );
+                changed |= (before - self.live_editor.heights[index]).abs() > 0.1;
+            }
+            if !changed {
+                break;
+            }
+            self.live_editor.rebuild_tops();
+        }
         let first = self
             .live_editor
             .tops
@@ -1092,7 +1093,9 @@ impl WorkspaceView {
                 let geometry_index = index.saturating_mul(65536) + sub;
                 let paint = canvas(
                     move |bounds, _, _| {
-                        registry.lock().unwrap().push(SourceRow {
+                        let mut rows = registry.lock().unwrap();
+                        rows.retain(|row| row.index != geometry_index);
+                        rows.push(SourceRow {
                             bounds,
                             index: geometry_index,
                             positions: geometry.positions.clone(),
