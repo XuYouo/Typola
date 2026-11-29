@@ -416,6 +416,8 @@ fn default_auto_save_delay() -> u64 {
     1000
 }
 
+fn default_sidebar_glass() -> u8 { 60 }
+
 fn default_drawer_width() -> f32 {
     DEFAULT_DRAWER_WIDTH
 }
@@ -497,6 +499,9 @@ pub struct Preferences {
     /// Sidebar width, set by dragging its right edge.
     #[serde(default = "default_drawer_width")]
     pub drawer_width: f32,
+    /// Visibility of the native macOS backdrop, from solid (0) to strongest (100).
+    #[serde(default = "default_sidebar_glass")]
+    pub sidebar_glass: u8,
     pub theme: ThemeMode,
     #[serde(default)]
     pub wallpaper: WallpaperPreferences,
@@ -556,6 +561,7 @@ impl Default for Preferences {
             line_height: 1.6,
             max_column_width: 760.0,
             drawer_width: DEFAULT_DRAWER_WIDTH,
+            sidebar_glass: default_sidebar_glass(),
             theme: ThemeMode::Auto,
             wallpaper: WallpaperPreferences::default(),
             palette: "default".to_string(),
@@ -657,6 +663,7 @@ impl Preferences {
         let content = fs::read_to_string(path)?;
         let mut pref: Preferences = toml::from_str(&content)?;
         pref.wallpaper.sanitize();
+        pref.sidebar_glass = pref.sidebar_glass.min(100);
         pref.line_height = Self::sanitize_line_height(pref.line_height);
         pref.drawer_width = Self::sanitize_drawer_width(pref.drawer_width);
         pref.max_column_width = Self::sanitize_column_width(pref.max_column_width);

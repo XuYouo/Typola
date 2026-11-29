@@ -115,7 +115,7 @@ Download installers directly from [GitHub Releases](https://github.com/271619054
 
 ## Default Keyboard Shortcuts
 
-Settings opens in the main window. Select **Back to workspace** at the top of the settings sidebar to return to your document.
+Settings opens in the main window. Select **Back to workspace** at the top of the settings sidebar to return to your document. Drag the sidebar divider on either page to adjust the shared width. On macOS, **Settings → Appearance → Sidebar glass intensity** controls how much of the background behind the window shows through.
 
 Every shortcut below can be inspected and rebound interactively in **Settings → Shortcuts** (click any key pill to record, `Backspace` to clear, `Esc` to cancel):
 

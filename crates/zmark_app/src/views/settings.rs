@@ -1,4 +1,5 @@
 mod wallpaper;
+use super::sidebar_layout;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::Sizable as _;
@@ -142,6 +143,8 @@ pub struct SettingsPage {
     font_selects: Option<(Entity<FontSelectState>, Entity<FontSelectState>, &'static I18nStrings)>,
     font_select_subs: Vec<Subscription>,
     wallpaper_ui: wallpaper::WallpaperSettings,
+    #[cfg(target_os = "macos")]
+    glass_slider: Option<Entity<gpui_component::slider::SliderState>>,
 }
 
 impl SettingsPage {
@@ -195,7 +198,41 @@ impl SettingsPage {
             font_selects: None,
             font_select_subs: Vec::new(),
             wallpaper_ui: wallpaper::WallpaperSettings::default(),
+            #[cfg(target_os = "macos")]
+            glass_slider: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_glass_setting(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_component::slider::{Slider, SliderEvent, SliderState};
+
+        let strength = self.preferences.sidebar_glass;
+        let slider = self.glass_slider.get_or_insert_with(|| {
+            let slider = cx.new(|_| SliderState::new()
+                .min(0.).max(100.).step(1.).default_value(f32::from(strength)));
+            cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
+                let (value, persist) = match event {
+                    // Accessibility steps emit Change without a following Release.
+                    SliderEvent::Change(value) => (value, !cx.has_active_drag()),
+                    SliderEvent::Release(value) => (value, true),
+                };
+                let strength = value.start().round() as u8;
+                let _ = this.workspace.update(cx, |ws, cx| {
+                    ws.state.preferences.sidebar_glass = strength;
+                    if persist { ws.state.save_preferences(); }
+                    cx.notify();
+                });
+            }).detach();
+            slider
+        });
+        render_setting_group(None, vec![render_setting_row(
+            self.strings.sidebar_glass, None,
+            div().flex().items_center().gap_2()
+                .child(div().w(px(120.)).child(Slider::new(slider).accessibility_label(self.strings.sidebar_glass)))
+                .child(div().w(px(36.)).child(format!("{strength}%"))),
+            &self.theme,
+        ).into_any_element()], &self.theme).into_any_element()
     }
 
     /// Builds the font pickers from the installed families, and rebuilds them
@@ -536,6 +573,11 @@ impl Render for SettingsPage {
         let wallpaper_section = if self.current_tab == SettingsTab::Appearance {
             Some(self.render_wallpaper_settings(window, cx))
         } else { None };
+        #[cfg(target_os = "macos")]
+        let glass_setting = (self.current_tab == SettingsTab::Appearance)
+            .then(|| self.render_glass_setting(cx));
+        #[cfg(not(target_os = "macos"))]
+        let glass_setting = None;
         let current_tab = self.current_tab;
         let current_mode = self.preferences.theme;
         let current_palette = self.preferences.palette.clone();
@@ -577,7 +619,7 @@ impl Render for SettingsPage {
         };
 
         let view_tab = cx.entity().clone();
-        let on_set_tab = Arc::new(move |tab: SettingsTab, _window: &mut Window, cx: &mut App| {
+        let on_set_tab = Arc::new(move |tab: SettingsTab, window: &mut Window, cx: &mut App| {
             view_tab.update(cx, |this, cx| {
                 if tab != SettingsTab::Shortcuts {
                     this.stop_recording_shortcut();
@@ -585,6 +627,7 @@ impl Render for SettingsPage {
                     this.shortcut_notice = None;
                 }
                 this.current_tab = tab;
+                window.refresh();
                 if let Some(ws) = this.workspace.upgrade() {
                     ws.update(cx, |ws, cx| { ws.state.set_settings_tab(tab); cx.notify(); });
                 }
@@ -823,6 +866,7 @@ impl Render for SettingsPage {
             });
         });
 
+        let sidebar_width = sidebar_layout::width(self.preferences.drawer_width, f32::from(window.viewport_size().width));
         let show_caption = cfg!(target_os = "windows") && !window.is_fullscreen();
         div()
             .id("settings_page")
@@ -830,7 +874,7 @@ impl Render for SettingsPage {
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
-            .bg(theme.bg)
+            .bg(sidebar_layout::backdrop(&theme, self.preferences.sidebar_glass))
             .text_color(theme.text_primary)
             .flex()
             .flex_row()
@@ -844,13 +888,7 @@ impl Render for SettingsPage {
             }))
             // Left Sidebar Navigation (Edge-to-Edge full height with traffic-lights safe insets)
             .child(
-                div()
-                    .w(px(160.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .bg(theme.bg)
+                sidebar_layout::sidebar(sidebar_width)
                     .px_2()
                     .pb_2()
                     .flex()
@@ -934,13 +972,11 @@ impl Render for SettingsPage {
             )
             // Right Content Panel
             .child(
-                div()
-                    .id("settings_content_scroll")
-                    .flex_1()
-                    .h_full()
-                    .p_6()
-                    .when(show_caption, |el| el.pt(px(36.)))
-                    .bg(theme.surface)
+                sidebar_layout::content_panel("settings_content_panel", &theme, sidebar_layout::PANEL_RADIUS)
+                    .flex().flex_col().overflow_hidden()
+                    .when(show_caption, |el| el.pt(px(32.)))
+                    .child(div().id("settings_content_scroll").flex_1().min_h(px(0.)).p_6()
+                    .when(show_caption, |el| el.pt(px(4.)))
                     .overflow_y_scroll()
                     // About keeps the title's space (so content starts at the same
                     // height on every page) but hides the text.
@@ -963,6 +999,7 @@ impl Render for SettingsPage {
                         SettingsTab::Appearance => render_appearance_tab(
                             font_selects,
                             wallpaper_section,
+                            glass_setting,
                             current_mode,
                             &current_palette,
                             effective_dark,
@@ -1089,7 +1126,7 @@ impl Render for SettingsPage {
                             on_restore_welcome,
                         )
                         .into_any_element(),
-                    }),
+                    })),
             )
             .when(show_caption, |el| {
                 el.child(
@@ -1100,11 +1137,6 @@ impl Render for SettingsPage {
                         .right_0()
                         .h(px(32.))
                         .flex()
-                        // Opaque bar: settings content scrolls under the caption buttons
-                        // and would otherwise show through and overlap them.
-                        .bg(theme.bg)
-                        .border_b_1()
-                        .border_color(theme.border)
                         .child(div().flex_1().h_full().occlude().window_control_area(WindowControlArea::Drag))
                         .child(crate::views::workspace::render_window_controls(&theme)),
                 )
@@ -1134,25 +1166,14 @@ where
         .text_size(px(tk::TEXT_LABEL))
         .on_click(handler);
 
-    let icon_color = if active {
-        theme.selection_text()
-    } else {
-        theme.text_muted
-    };
-    let icon = svg().path(icon_path).size(px(16.)).text_color(icon_color);
-
-    if active {
-        // The fill is the sliding `SlideThumb` behind the list.
-        base.font_weight(FontWeight::MEDIUM)
-            .text_color(theme.selection_text())
-            .child(div().flex_shrink_0().child(icon))
-            .child(div().flex_1().min_w(px(0.)).whitespace_normal().child(title))
-    } else {
-        base.text_color(theme.text_muted)
-            .hover(|s| s.bg(theme.hover_bg()).text_color(theme.text_primary))
-            .child(div().flex_shrink_0().child(icon))
-            .child(div().flex_1().min_w(px(0.)).whitespace_normal().child(title))
-    }
+    // The sliding fill can animate. The label's weight belongs to the
+    // selected tab in this frame, independently of the pointer or animation.
+    let color = if active { theme.selection_text() } else { theme.text_muted };
+    let weight = if active { FontWeight::MEDIUM } else { FontWeight::NORMAL };
+    base.text_color(color)
+        .when(!active, |el| el.hover(|s| s.bg(theme.hover_bg())))
+        .child(div().flex_shrink_0().child(svg().path(icon_path).size(px(16.)).text_color(color)))
+        .child(div().flex_1().min_w(px(0.)).whitespace_normal().font_weight(weight).child(title))
 }
 
 /// Section heading shared by every settings page.
@@ -1660,6 +1681,7 @@ fn render_font_group(
 fn render_appearance_tab(
     font_selects: Option<(Entity<FontSelectState>, Entity<FontSelectState>)>,
     wallpaper_section: Option<AnyElement>,
+    glass_setting: Option<AnyElement>,
     current_mode: ThemeMode,
     current_palette: &str,
     effective_dark: bool,
@@ -1707,6 +1729,7 @@ fn render_appearance_tab(
                 )),
             theme,
         ))
+        .when_some(glass_setting, |el, setting| el.child(setting))
         .child(
             div()
                 .flex()

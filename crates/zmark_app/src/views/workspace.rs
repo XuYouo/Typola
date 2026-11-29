@@ -17,6 +17,7 @@ use crate::views::lightbox::{render_lightbox, LightboxState};
 use crate::updater::{PreparedUpdate, UpdateConfig, UpdateStatus};
 use crate::views::preview::PreviewScrollState;
 use crate::views::settings::SettingsPage;
+use crate::views::sidebar_layout;
 
 mod source;
 mod find;
@@ -2475,6 +2476,54 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    fn sidebar_resize_container(&self, cx: &Context<Self>) -> Div {
+        div().relative().size_full()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if !this.is_resizing_drawer { return; }
+                if event.pressed_button == Some(MouseButton::Left) {
+                    let width = sidebar_layout::width(f32::from(event.position.x), this.workspace_width);
+                    this.state.set_drawer_width(width);
+                } else {
+                    this.end_drawer_resize();
+                }
+                cx.notify();
+            }))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.is_resizing_drawer {
+                    this.end_drawer_resize();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.is_resizing_drawer {
+                    this.end_drawer_resize();
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn drawer_resize_handle(&self, theme: &crate::theme::ThemeColors, cx: &Context<Self>) -> Stateful<Div> {
+        let hover = theme.text_muted.opacity(0.30);
+        div().id("drawer_resize_handle").debug_selector(|| "drawer_resize_handle".into())
+            .absolute().top_0().bottom_0().left(px(self.drawer_width() - 3.0)).w(px(6.))
+            .flex().justify_center().py(px(sidebar_layout::PANEL_RADIUS))
+            .cursor_col_resize().group("drawer_resize")
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count == 2 {
+                    this.is_resizing_drawer = false;
+                    this.state.set_drawer_width(zmark_core::config::DEFAULT_DRAWER_WIDTH);
+                    this.state.save_preferences();
+                } else {
+                    this.is_resizing_drawer = true;
+                }
+                cx.notify();
+            }))
+            .child(div().w(px(2.)).h_full().rounded_full()
+                .group_hover("drawer_resize", |el| el.bg(hover))
+                .when(self.is_resizing_drawer, |el| el.bg(hover)))
+    }
+
     /// Ends a sidebar edge drag and persists the final width once.
     fn end_drawer_resize(&mut self) {
         if std::mem::take(&mut self.is_resizing_drawer) {
@@ -2626,8 +2675,12 @@ impl WorkspaceView {
         }
     }
 
+    fn drawer_width(&self) -> f32 {
+        sidebar_layout::width(self.state.preferences.drawer_width, self.workspace_width)
+    }
+
     fn visible_drawer_width(&self) -> f32 {
-        (self.state.preferences.drawer_width * self.drawer_progress).round()
+        (self.drawer_width() * self.drawer_progress).round()
     }
 
     pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
@@ -3579,7 +3632,7 @@ impl WorkspaceView {
         }
     }
 
-    fn sync_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_wallpaper(&mut self, radius: f32, window: &mut Window, cx: &mut Context<Self>) {
         if self.wallpaper.is_none() && self.wallpaper_enabled() {
             let wallpaper = cx.new(crate::wallpaper::WallpaperView::new);
             cx.observe(&wallpaper, |_, _, cx| cx.notify()).detach();
@@ -3588,6 +3641,7 @@ impl WorkspaceView {
         if let Some(wallpaper) = &self.wallpaper {
             let style = self.state.preferences.wallpaper.style(self.state.theme.is_dark).clone();
             wallpaper.update(cx, |view, cx| {
+                view.set_corner_radius(radius, cx);
                 view.configure(style, self.state.theme.surface, cx);
                 view.release_retired(window, cx);
             });
@@ -3643,7 +3697,7 @@ impl WorkspaceView {
         // Round the absolute text position once. Rounding the sidebar width
         // and this inset independently can move the text backwards by 1px.
         let header_start = closed_inset
-            + (self.state.preferences.drawer_width + open_inset - closed_inset) * self.drawer_progress;
+            + (self.drawer_width() + open_inset - closed_inset) * self.drawer_progress;
         let header_pl = px(header_start.round() - self.visible_drawer_width());
 
         // Right padding: on Windows/Linux, reserve 138px for system window controls (min/max/close).
@@ -3676,7 +3730,6 @@ impl WorkspaceView {
             .w_full()
             .pl(header_pl)
             .pr(header_pr)
-            .bg(self.canvas_background())
             .flex()
             .items_center()
             .justify_between()
@@ -4107,6 +4160,7 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hide_live_caret();
+        self.workspace_width = f32::from(window.viewport_size().width);
         cx.set_reduce_motion(self.state.preferences.reduce_motion);
         let locale = self.state.preferences.locale.resolve();
         if let Some((_, tag, _)) = zmark_core::i18n::SupportedLocale::all().iter().find(|(candidate, _, _)| *candidate == locale) {
@@ -4114,7 +4168,10 @@ impl Render for WorkspaceView {
             if &*gpui_component::locale() != tag { gpui_component::set_locale(tag); }
         }
         if let Some((page, _)) = &self.settings_page {
-            return page.clone().into_any_element();
+            return self.sidebar_resize_container(cx)
+                .child(page.clone())
+                .child(self.drawer_resize_handle(&self.state.theme, cx))
+                .into_any_element();
         }
         self.refresh_find();
         self.state.view_mode = ViewMode::Source;
@@ -4189,7 +4246,6 @@ impl Render for WorkspaceView {
             }));
         }
         self.source_rows.lock().unwrap().clear();
-        self.workspace_width = f32::from(window.viewport_size().width);
         self.window_handle = Some(window.window_handle());
 
         // Size-table virtual list: rebuild estimates when AST/layout inputs change,
@@ -4390,7 +4446,9 @@ impl Render for WorkspaceView {
             }
         }
 
-        self.sync_wallpaper(window, cx);
+        let panel_radius = sidebar_layout::PANEL_RADIUS * self.drawer_progress;
+        let native_glass = cfg!(target_os = "macos") && self.state.preferences.sidebar_glass > 0;
+        self.sync_wallpaper(if native_glass { panel_radius } else { 0.0 }, window, cx);
         let block_editor = self.block_editor_slot(window, cx);
         let block_motions = self.sample_block_motions(window);
         let live_editor = if self.state.doc().outline.is_some() {
@@ -4641,10 +4699,10 @@ impl Render for WorkspaceView {
         );
 
         let show_drawer = self.state.drawer_open || self.drawer_progress > 0.0;
-        let drawer_w = self.state.preferences.drawer_width;
+        let drawer_w = self.drawer_width();
         let is_drawer_closing = self.drawer_closing;
 
-        let root = div()
+        let root = self.sidebar_resize_container(cx)
             .key_context("Workspace")
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if this.sidebar_busy { return; }
@@ -4667,16 +4725,6 @@ impl Render for WorkspaceView {
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.source_mouse_move(event, window, cx);
-                if this.is_resizing_drawer {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        // Keep at least 240px of canvas so the sidebar never swallows the window.
-                        let canvas_floor = (this.workspace_width - 240.0).max(zmark_core::config::MIN_DRAWER_WIDTH);
-                        this.state.set_drawer_width(f32::from(event.position.x).min(canvas_floor));
-                    } else {
-                        this.end_drawer_resize();
-                    }
-                    cx.notify();
-                }
                 if this.is_resizing_column {
                     if event.pressed_button == Some(MouseButton::Left) {
                         if let Some(bounds) = this.preview_content_bounds {
@@ -4726,7 +4774,6 @@ impl Render for WorkspaceView {
                 this.pending_block_click = None;
                 this.release_source_drag(MouseButton::Left);
                 this.is_resizing_split = false;
-                this.end_drawer_resize();
                 this.end_column_resize();
                 this.end_preview_selection();
                 cx.notify();
@@ -4738,7 +4785,6 @@ impl Render for WorkspaceView {
                 if this.is_resizing_split {
                     this.is_resizing_split = false;
                 }
-                this.end_drawer_resize();
                 this.end_column_resize();
                 if this.is_preview_selecting {
                     this.end_preview_selection();
@@ -4982,9 +5028,8 @@ impl Render for WorkspaceView {
             .size_full()
             .flex()
             .flex_row()
-            .bg(theme.bg)
-            .relative()
-            .when(wallpaper_enabled, |el| {
+            .bg(sidebar_layout::backdrop(theme, self.state.preferences.sidebar_glass))
+            .when(wallpaper_enabled && !native_glass, |el| {
                 el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
             })
             .text_color(theme.text_primary)
@@ -4992,19 +5037,13 @@ impl Render for WorkspaceView {
             .when(show_drawer, |body| {
                 let on_select_heading_drawer = on_select_heading.clone();
                 body.child(
-                    div()
+                    sidebar_layout::sidebar(self.visible_drawer_width())
                         .id("animated_drawer")
-                        .w(px(self.visible_drawer_width()))
-                        .flex_shrink_0()
-                        .h_full()
-                        .overflow_hidden()
                         .child(
                             div()
                                 .w(px(drawer_w))
                                 .h_full()
-                                .border_r_1()
-                                .border_color(theme.border)
-                                .bg(if wallpaper_enabled { gpui::transparent_black() } else { theme.bg })
+                                .when(wallpaper_enabled && !native_glass, |el| el.bg(theme.bg.opacity(0.18)))
                                 .overflow_hidden()
                                 .child({
                                     let view_search = cx.entity().clone();
@@ -5091,7 +5130,6 @@ impl Render for WorkspaceView {
                                     });
                                     let os = cx.platform_info().os;
                                     let search_params = crate::views::drawer::DrawerSearchParams {
-                                        wallpaper: wallpaper_enabled,
                                         search_query: self.state.search_query.clone(),
                                         has_search_matches: self.state.has_search_matches(),
                                         search_in_progress: self.state.search_in_progress,
@@ -5162,16 +5200,14 @@ impl Render for WorkspaceView {
             })
             // 2. Center Content Canvas (Seamless edge-to-edge surface with integrated 38px header)
             .child(
-                div()
-                    .id("workspace_canvas")
-                    .flex_1()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .h_full()
-                    .bg(self.canvas_background())
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
+                sidebar_layout::content_panel("workspace_canvas", theme, panel_radius)
+                    .flex().flex_col().overflow_hidden()
+                    // GPUI clips children to a rectangle. Keep the scroll view clear of the lower arcs.
+                    .pb(px(panel_radius))
+                    .when(wallpaper_enabled && !native_glass, |el| el.bg(gpui::transparent_black()))
+                    .when(wallpaper_enabled && native_glass, |el| {
+                        el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
+                    })
                     .child(self.render_canvas_header(
                         window,
                         theme,
@@ -5881,40 +5917,7 @@ impl Render for WorkspaceView {
                     )
                     // Sidebar resize handle: a 6px hit zone straddling the drawer's right border.
                     .when(self.state.drawer_open && !is_drawer_closing && self.drawer_progress == 1.0, |root| {
-                        root.child(
-                            div()
-                                .id("drawer_resize_handle")
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(drawer_w - 3.0))
-                                .w(px(6.))
-                                .flex()
-                                .justify_center()
-                                .cursor_col_resize()
-                                .group("drawer_resize")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        if event.click_count == 2 {
-                                            this.is_resizing_drawer = false;
-                                            this.state.set_drawer_width(zmark_core::config::DEFAULT_DRAWER_WIDTH);
-                                            this.state.save_preferences();
-                                        } else {
-                                            this.is_resizing_drawer = true;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(2.))
-                                        .h_full()
-                                        .when(self.is_resizing_drawer, |el| el.bg(theme.accent))
-                                        .group_hover("drawer_resize", |s| s.bg(theme.accent)),
-                                ),
-                        )
+                        root.child(self.drawer_resize_handle(theme, cx))
                     })
                     // A single toggle survives both states, keeping its position,
                     // hit target and hover state throughout the transition.

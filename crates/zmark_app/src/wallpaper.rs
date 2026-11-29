@@ -85,6 +85,7 @@ pub fn import(path: &Path, directory: &Path) -> Result<WallpaperEntry, String> {
 pub struct WallpaperView {
     style: WallpaperStyle,
     background: Hsla,
+    corner_radius: f32,
     image: Option<Arc<RenderImage>>,
     retired: Vec<Arc<RenderImage>>,
     task: Option<Task<()>>,
@@ -109,12 +110,20 @@ impl WallpaperView {
         Self {
             style: WallpaperStyle::default(),
             background: transparent_black(),
+            corner_radius: 0.0,
             image: None,
             retired: Vec::new(),
             task: None,
             error: None,
         }
     }
+    pub fn set_corner_radius(&mut self, radius: f32, cx: &mut Context<Self>) {
+        if self.corner_radius != radius {
+            self.corner_radius = radius;
+            cx.notify();
+        }
+    }
+
     pub fn configure(&mut self, style: WallpaperStyle, background: Hsla, cx: &mut Context<Self>) {
         let reload = self.style.path != style.path || self.style.blur != style.blur;
         if self.style == style && self.background == background {
@@ -178,11 +187,13 @@ impl Render for WallpaperView {
         div()
             .size_full()
             .overflow_hidden()
+            .rounded(px(self.corner_radius))
             .bg(self.background)
             .when_some(self.image.clone(), |el, image| {
                 el.child(
                     img(image)
                         .size_full()
+                        .rounded(px(self.corner_radius))
                         .object_fit(ObjectFit::Cover)
                         .opacity(1.0 - self.style.transparency / 100.0),
                 )

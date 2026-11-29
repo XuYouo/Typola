@@ -80,13 +80,15 @@ fn settings_click_persists_only_the_workspace_owned_preferences(cx: &mut gpui::T
 
 #[gpui::test]
 fn settings_round_trip_preserves_the_document_in_one_window(cx: &mut gpui::TestAppContext) {
-    use gpui::{AppContext, Modifiers};
+    use gpui::{point, px, AppContext, Modifiers, MouseButton};
     use zmark_app::{state::AppState, views::workspace::WorkspaceView};
     use zmark_core::document::Document;
 
     let mut fixture = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let mut state = AppState::new_isolated(Document::new_scratch_with_text("first line".into()));
+        state.drawer_open = true;
+        state.preferences.drawer_width = 218.0;
         state.editor.set_cursor(0, 5);
         state.editor.insert_text("!");
         let workspace = cx.new(|cx| WorkspaceView::new(state, cx));
@@ -97,6 +99,7 @@ fn settings_round_trip_preserves_the_document_in_one_window(cx: &mut gpui::TestA
     let workspace = fixture.unwrap();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let before = workspace.read_with(cx, |ws, _| (ws.state.active.clone(), ws.state.editor.clone()));
+    let original_edge = cx.debug_bounds("drawer_resize_handle").unwrap().center();
     let open = cx.debug_bounds("btn_settings").unwrap();
     cx.simulate_click(open.center(), Modifiers::none());
     cx.run_until_parked();
@@ -104,6 +107,15 @@ fn settings_round_trip_preserves_the_document_in_one_window(cx: &mut gpui::TestA
         window.draw(cx).clear(cx);
         assert_eq!(cx.windows().len(), 1);
     });
+    let edge = cx.debug_bounds("drawer_resize_handle").unwrap().center();
+    assert_eq!(edge.x, original_edge.x);
+    let wider = edge + point(px(36.), px(0.));
+    cx.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(wider, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(wider, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    assert_eq!(cx.debug_bounds("drawer_resize_handle").unwrap().center().x, wider.x);
     let back = cx.debug_bounds("settings_back").unwrap();
     assert!(cx.debug_bounds("btn_settings").is_none());
     cx.simulate_click(back.center(), Modifiers::none());
@@ -111,10 +123,13 @@ fn settings_round_trip_preserves_the_document_in_one_window(cx: &mut gpui::TestA
     cx.update(|window, cx| {
         window.draw(cx).clear(cx);
         let ws = workspace.read(cx);
+        let saved = zmark_core::config::Preferences::load_from_path(&ws.state.preferences_path).unwrap();
+        assert_eq!(saved.drawer_width, f32::from(wider.x));
         assert_eq!(ws.state.active, before.0);
         assert_eq!(ws.state.editor, before.1);
         assert!(ws.focus_handle.is_focused(window));
     });
+    assert_eq!(cx.debug_bounds("drawer_resize_handle").unwrap().center().x, wider.x);
     assert!(cx.debug_bounds("settings_page").is_none());
     assert!(cx.debug_bounds("btn_settings").is_some());
 }

@@ -2,7 +2,6 @@
 //! as the workspace. Global handlers also work while Settings has focus.
 use crate::{actions, state::SettingsTab, theme::ALL_PALETTES, views::workspace::WorkspaceView};
 use gpui::*;
-use std::{cell::RefCell, rc::Rc};
 use zmark_core::{
     config::{Preferences, ThemeMode, CUSTOM_PALETTE_ID},
     i18n::{I18nStrings, SupportedLocale},
@@ -111,12 +110,16 @@ pub fn init(workspace: &Entity<WorkspaceView>, window: &Window, cx: &mut App) {
     fonts.dedup();
     let state = &workspace.read(cx).state;
     rebuild(&state.preferences, state.strings, &fonts, cx);
-    let last = Rc::new(RefCell::new(state.preferences.clone()));
+    let mut last = state.preferences.clone();
     cx.observe(workspace, move |workspace, cx| {
         let state = &workspace.read(cx).state;
-        if *last.borrow() != state.preferences {
+        // Neither drag changes a menu item. Avoid rebuilding the entire system
+        // font menu on every pointer move while the sidebar is resized or tinted.
+        last.drawer_width = state.preferences.drawer_width;
+        last.sidebar_glass = state.preferences.sidebar_glass;
+        if last != state.preferences {
             rebuild(&state.preferences, state.strings, &fonts, cx);
-            *last.borrow_mut() = state.preferences.clone();
+            last = state.preferences.clone();
         }
     })
     .detach();

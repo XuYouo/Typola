@@ -50,6 +50,8 @@ fn main() {
 
         let window_options = WindowOptions {
             titlebar: zmark_app::platform::titlebar_options("ZMark", 12.0),
+            #[cfg(target_os = "macos")]
+            window_background: WindowBackgroundAppearance::Blurred,
             window_decorations: zmark_app::platform::window_decorations(),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
@@ -145,7 +147,12 @@ fn main() {
             }
 
             let hosted = WorkspaceView::cached_with_caret(view, cx);
-            cx.new(|cx| gpui_component::Root::new(hosted, window, cx))
+            cx.new(|cx| {
+                let root = gpui_component::Root::new(hosted, window, cx);
+                #[cfg(target_os = "macos")]
+                let root = root.bg(transparent_black());
+                root
+            })
         })
         .unwrap();
     });
