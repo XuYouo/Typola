@@ -776,6 +776,10 @@ impl AppState {
             std::io::ErrorKind::NotFound, "Draft has no disk file",
         ))?;
         let text = fs::read_to_string(path)?;
+        if self.doc().outline.is_some() {
+            let doc = Document::from_file(path.clone())?;
+            *self.doc_mut() = doc;
+        }
         if text.contains('\0') {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Disk file is no longer text"));
         }
@@ -1501,6 +1505,22 @@ impl AppState {
         true
     }
 
+    /// Creates a distinct outline draft without replacing existing notes.
+    pub fn new_outline(&mut self, title: &str, outline: zmark_core::outliner::Outline) {
+        self.sync_from_editor(); self.park_editor_session();
+        let key = DocKey::Scratch(self.next_scratch_id); self.next_scratch_id += 1;
+        let mut doc = Document::new_named_scratch_with_text(title, String::new());
+        doc.set_outline(outline);
+        self.editor.reset_text(&doc.buffer);
+        self.open_docs.push(OpenDoc { key: key.clone(), doc, session: None });
+        self.active = Some(key); self.editor_dirty = false;
+    }
+
+    pub fn set_outline(&mut self, outline: zmark_core::outliner::Outline) {
+        self.doc_mut().set_outline(outline);
+        let text = self.doc().buffer.clone(); self.editor.reset_text(&text); self.editor_dirty = false;
+    }
+
     /// Focuses the existing draft slot, or creates a new draft if none exists.
     pub fn focus_or_create_draft(&mut self) {
         self.sync_from_editor();
@@ -1824,7 +1844,14 @@ impl AppState {
             }
         }
         self.sync_from_editor();
-        rename_noreplace(old, &new)?;
+        let sidecar = zmark_core::outliner::sidecar_path(old);
+        let new_sidecar = zmark_core::outliner::sidecar_path(&new);
+        let move_sidecar = !is_dir && sidecar.exists();
+        if move_sidecar { rename_noreplace(&sidecar, &new_sidecar)?; }
+        if let Err(error) = rename_noreplace(old, &new) {
+            if move_sidecar { rename_noreplace(&new_sidecar, &sidecar).map_err(|rollback| std::io::Error::other(format!("Rename failed: {error}; metadata rollback failed: {rollback}")))?; }
+            return Err(error);
+        }
         let mut warning = None;
         let preferences_path = map(&self.preferences_path);
         let hidden_paths: Vec<_> = self.preferences.sidebar_hidden_paths.iter().map(|p| map(p)).collect();
@@ -1841,6 +1868,7 @@ impl AppState {
                 if let Err(rollback) = rename_noreplace(&new, old) {
                     warning = Some(format!("已更名到 {}，但配置未保存且回滚失败：{error}；{rollback}", new.display()));
                 } else {
+                    if move_sidecar { rename_noreplace(&new_sidecar, &sidecar)?; }
                     return Err(std::io::Error::other(format!("配置保存失败，已回滚更名：{error}")));
                 }
             }

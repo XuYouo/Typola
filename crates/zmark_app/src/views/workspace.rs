@@ -23,6 +23,7 @@ mod find;
 mod tabs;
 mod block_edit;
 mod live;
+mod outliner;
 pub use block_edit::{BlockEdit, BlockEditorSlot};
 pub use source::{SourceCommand, SourceComposition, SourceDrag, SourceRow};
 
@@ -218,6 +219,8 @@ pub struct WorkspaceView {
     pub editor_content_bounds: Option<Bounds<Pixels>>,
     pub source_rows: Arc<std::sync::Mutex<Vec<SourceRow>>>,
     live_editor: live::LiveEditor,
+    outliner: outliner::OutlinerView,
+    outline_sessions: HashMap<crate::state::DocKey, outliner::OutlinerView>,
     pub source_composition: Option<SourceComposition>,
     pub source_drag: Option<SourceDrag>,
     /// Press, released flag, and whether it landed in the block editor.
@@ -415,6 +418,8 @@ impl WorkspaceView {
             editor_content_bounds: None,
             source_rows: Arc::new(std::sync::Mutex::new(Vec::new())),
             live_editor: live::LiveEditor::default(),
+            outliner: outliner::OutlinerView::default(),
+            outline_sessions: HashMap::new(),
             source_composition: None,
             source_drag: None,
             source_click_after_composition: None,
@@ -3167,7 +3172,7 @@ impl WorkspaceView {
             });
             let Ok(affected) = affected else { return; };
             let results = app.background_executor().spawn(async move {
-                targets.into_iter().map(|path| { let result = crate::platform::move_file_to_trash(&path); (path,result) }).collect::<Vec<_>>()
+                targets.into_iter().map(|path| { let result = outliner::trash_file_pair(&path); (path,result) }).collect::<Vec<_>>()
             }).await;
             let _ = this.update(app, |this,cx| {
                 this.sidebar_busy = false;
@@ -3887,6 +3892,9 @@ impl WorkspaceView {
                                     ))
                                 },
                             )
+                            .child(render_icon_button("btn_outliner", "新建大纲笔记 / 将当前 Markdown 导入副本", false, theme,
+                                svg().path("icons/list.svg").size(px(16.)).text_color(theme.text_muted),
+                                cx.listener(|this,_,window,cx|this.create_outline(this.state.doc().outline.is_none(),window,cx))))
                             .child(render_animated_icon_button(
                                 "btn_find", tip_find, theme,
                                 svg().path("icons/search.svg").size(px(16.)).text_color(theme.text_muted),
@@ -4383,7 +4391,10 @@ impl Render for WorkspaceView {
 
         let block_editor = self.block_editor_slot(window, cx);
         let block_motions = self.sample_block_motions(window);
-        let live_editor = if self.state.active.is_some() && self.is_live_markdown() {
+        let live_editor = if self.state.doc().outline.is_some() {
+            self.hide_live_caret();
+            Some(self.render_outliner(window,cx))
+        } else if self.state.active.is_some() && self.is_live_markdown() {
             Some(self.render_live_editor(window, cx))
         } else { None };
         let is_dirty = self.state.is_dirty();
@@ -5367,7 +5378,7 @@ impl Render for WorkspaceView {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _window, cx| {
-                                                        this.state.doc_mut().resolve_conflict_keep_local();
+                                                        if this.state.doc().outline.is_some() {this.outline_save_as(cx);} else {this.state.doc_mut().resolve_conflict_keep_local();}
                                                         cx.notify();
                                                     }),
                                                 )

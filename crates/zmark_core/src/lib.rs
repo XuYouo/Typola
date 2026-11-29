@@ -10,3 +10,5 @@ pub mod i18n;
 pub mod live;
 pub mod mermaid;
 pub mod syntax;
+
+pub mod outliner;

@@ -7,3 +7,5 @@ mod i18n_test;
 mod mermaid_desugar_test;
 mod rework4_stage_a_test;
 mod sync_scroll_test;
+
+mod outliner_test;

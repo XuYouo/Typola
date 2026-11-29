@@ -64,6 +64,9 @@ pub enum DocumentStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     pub path: Option<PathBuf>,
+    pub outline: Option<crate::outliner::Outline>,
+    saved_outline: Option<crate::outliner::Outline>,
+    sidecar_raw: Option<String>,
     scratch_name: Option<String>,
     scratch_name_dirty: bool,
     pub buffer: String,
@@ -87,6 +90,7 @@ impl Document {
         let parsed = Arc::new(parse_markdown(&buffer));
         Self {
             path: None,
+            outline: None, saved_outline: None, sidecar_raw: None,
             scratch_name: None,
             scratch_name_dirty: false,
             last_saved_content: buffer.clone(),
@@ -125,9 +129,11 @@ impl Document {
         if buffer.contains('\0') {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Binary files cannot be edited as text"));
         }
+        let (outline, sidecar_raw) = crate::outliner::read(&path, &buffer)?;
         let parsed = Arc::new(parse_document(&buffer, Some(&path)));
         Ok(Self {
             path: Some(path),
+            saved_outline: outline.clone(), outline, sidecar_raw,
             scratch_name: None,
             scratch_name_dirty: false,
             last_saved_content: buffer.clone(),
@@ -137,6 +143,15 @@ impl Document {
             parsed,
             parse_stale: false,
         })
+    }
+
+    pub fn set_outline(&mut self, outline: crate::outliner::Outline) {
+        let text = outline.markdown();
+        self.outline = Some(outline);
+        self.set_buffer(text);
+        if self.status != DocumentStatus::ConflictOnDisk {
+            self.status = if self.outline == self.saved_outline && self.buffer == self.last_saved_content && !self.scratch_name_dirty { DocumentStatus::Clean } else { DocumentStatus::Modified };
+        }
     }
 
     /// User-friendly display name with custom localized fallback for untitled documents.
@@ -175,7 +190,7 @@ impl Document {
         self.parsed = Arc::new(parse_document(&self.buffer, self.path.as_deref()));
         self.parse_stale = false;
         if self.status != DocumentStatus::ConflictOnDisk {
-            if self.buffer == self.last_saved_content && !self.scratch_name_dirty {
+            if self.buffer == self.last_saved_content && !self.scratch_name_dirty && self.outline == self.saved_outline {
                 self.status = DocumentStatus::Clean;
             } else {
                 self.status = DocumentStatus::Modified;
@@ -191,7 +206,7 @@ impl Document {
         self.buffer = new_text;
         self.parse_stale = true;
         if self.status != DocumentStatus::ConflictOnDisk {
-            if self.buffer == self.last_saved_content && !self.scratch_name_dirty {
+            if self.buffer == self.last_saved_content && !self.scratch_name_dirty && self.outline == self.saved_outline {
                 self.status = DocumentStatus::Clean;
             } else {
                 self.status = DocumentStatus::Modified;
@@ -236,6 +251,19 @@ impl Document {
         if disk.contains('\0') {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Disk file is no longer text"));
         }
+        if self.outline.is_some() {
+            let actual = fs::read_to_string(crate::outliner::sidecar_path(path))?;
+            if self.sidecar_raw.as_ref() != Some(&actual) || disk != self.last_saved_content {
+                if self.status == DocumentStatus::Clean {
+                    let (outline, raw) = crate::outliner::read(path, &disk)?;
+                    self.outline = outline.clone(); self.saved_outline = outline; self.sidecar_raw = raw;
+                    self.handle_disk_change(disk);
+                    return Ok(true);
+                }
+                self.status = DocumentStatus::ConflictOnDisk;
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Outline changed on disk; reopen the disk copy or save local edits to a new file"));
+            }
+        }
         let expected = self.observed_disk_content.as_ref().unwrap_or(&self.last_saved_content);
         if &disk == expected { return Ok(false); }
         let reload = self.status == DocumentStatus::Clean && disk != self.buffer;
@@ -252,8 +280,12 @@ impl Document {
         if self.status == DocumentStatus::ConflictOnDisk {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "File changed on disk; resolve the conflict before saving"));
         }
+        if let Some(outline) = &self.outline {
+            self.sidecar_raw = Some(crate::outliner::prepare_save(&path, outline, self.saved_outline.as_ref(), self.sidecar_raw.as_deref(), false)?);
+        }
         // Save must never silently recreate a deleted file.
         crate::file_ops::atomic_write(&path.canonicalize()?, self.buffer.as_bytes(), true)?;
+        self.saved_outline = self.outline.clone();
         self.last_saved_content.clone_from(&self.buffer);
         self.observed_disk_content = None;
         self.status = DocumentStatus::Clean;
@@ -265,10 +297,19 @@ impl Document {
         if self.path.as_ref().is_some_and(|old| old == &path || old.canonicalize().ok().zip(path.canonicalize().ok()).is_some_and(|(a, b)| a == b)) {
             return self.save();
         }
-        crate::file_ops::atomic_write(&path, self.buffer.as_bytes(), false)?;
+        if self.outline.is_some() && path.exists() { return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Choose a new file name for the outline")); }
+        let sidecar_raw = if let Some(outline) = &self.outline {
+            Some(crate::outliner::prepare_save(&path, outline, None, None, true)?)
+        } else { None };
+        if let Err(error) = crate::file_ops::atomic_write(&path, self.buffer.as_bytes(), false) {
+            if sidecar_raw.is_some() { let _ = fs::remove_file(crate::outliner::sidecar_path(&path)); }
+            return Err(error);
+        }
+        self.sidecar_raw = sidecar_raw;
         self.path = Some(path);
         self.scratch_name = None;
         self.scratch_name_dirty = false;
+        self.saved_outline = self.outline.clone();
         self.last_saved_content.clone_from(&self.buffer);
         self.observed_disk_content = None;
         self.status = DocumentStatus::Clean;

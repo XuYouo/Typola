@@ -45,6 +45,10 @@
 
 ---
 
+### Local outline notebooks
+
+The list button opens a native outline workspace with nesting, folding, zoom, branch reordering, tasks, stars, links/backlinks and mirrors within a notebook, search, daily journal nodes, and Markdown/OPML import and export. Notes use a readable `.md` file with a companion `.md.zmark.json` for node identities and metadata; move both files together. See [format, interaction guide and current scope](docs/adr/0044-file-backed-outliner.md).
+
 ## Architecture & Tech Stack
 
 ```mermaid

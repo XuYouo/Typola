@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 /// File types supported by the sidebar and external file drops.
 pub fn is_supported_text(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if name.ends_with(".zmark.json") { return false; }
     if matches!(name.as_str(), "dockerfile" | "makefile" | "justfile" | ".gitignore" | ".gitattributes" | ".editorconfig" | ".env") {
         return true;
     }

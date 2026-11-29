@@ -9,6 +9,7 @@ publish = false
 test-observation = ["zmark_core/test-observation"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zmark_core = { path = "../zmark_core" }
 gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
 gpui-component = { version = "=0.9.1", default-features = false }

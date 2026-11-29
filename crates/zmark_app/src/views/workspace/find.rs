@@ -105,6 +105,7 @@ impl FindState {
 
 impl WorkspaceView {
     pub(super) fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.doc().outline.is_some() {self.focus_outline_search(window,cx);return;}
         if self.sidebar_busy
             || self.lightbox.is_open
             || self.is_renaming
