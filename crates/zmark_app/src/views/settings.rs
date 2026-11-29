@@ -888,7 +888,7 @@ impl Render for SettingsPage {
             }))
             // Left Sidebar Navigation (Edge-to-Edge full height with traffic-lights safe insets)
             .child(
-                sidebar_layout::sidebar(sidebar_width)
+                sidebar_layout::sidebar(sidebar_width, &theme)
                     .px_2()
                     .pb_2()
                     .flex()
@@ -917,7 +917,7 @@ impl Render for SettingsPage {
                             SettingsTab::About => 4,
                         },
                         crate::views::slide_thumb::SlotLayout::Column { height: 32.0 },
-                        div().size_full().rounded(px(tk::RADIUS)).bg(theme.control_selection_bg()),
+                        div().size_full().rounded(px(tk::RADIUS)).bg(sidebar_layout::selection_fill(&theme)),
                     ).gap(4.0))
                     .child(render_nav_item(
                         strings.appearance,
@@ -1171,7 +1171,7 @@ where
     let color = if active { theme.selection_text() } else { theme.text_muted };
     let weight = if active { FontWeight::MEDIUM } else { FontWeight::NORMAL };
     base.text_color(color)
-        .when(!active, |el| el.hover(|s| s.bg(theme.hover_bg())))
+        .when(!active, |el| el.hover(|s| s.bg(sidebar_layout::hover_fill(theme))))
         .child(div().flex_shrink_0().child(svg().path(icon_path).size(px(16.)).text_color(color)))
         .child(div().flex_1().min_w(px(0.)).whitespace_normal().font_weight(weight).child(title))
 }

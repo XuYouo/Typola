@@ -1,3 +1,4 @@
+use super::sidebar_layout;
 use gpui::prelude::*;
 use gpui::*;
 use std::path::PathBuf;
@@ -278,7 +279,7 @@ pub fn render_drawer_with_search(
                                         div()
                                             .size_full()
                                             .rounded(px(6.))
-                                            .bg(theme.control_selection_bg()),
+                                            .bg(sidebar_layout::selection_fill(theme)),
                                     )
                                     .gap(header_gap),
                                 )
@@ -389,7 +390,7 @@ pub fn render_drawer_with_search(
                         selection.row_masks.clear();
                     }
                     let mut content = div().relative().flex().flex_col().gap_1()
-                        .child(crate::views::sidebar_selection::selection_layer(search.selection.clone(), theme.control_selection_bg(), search.reduce_motion));
+                        .child(crate::views::sidebar_selection::selection_layer(search.selection.clone(), sidebar_layout::selection_fill(theme), search.reduce_motion));
 
                     // ==========================================
                     // 1. Drafts (Markdown and outline notebooks share the file list)
@@ -444,6 +445,7 @@ pub fn render_drawer_with_search(
                                 .id(("drawer_draft_item", draft_id))
                                 .debug_selector(|| "drawer_draft_item".to_string())
                                 .group("drawer_draft_row")
+                                .when(is_macos, |el| el.hover(|s| s.bg(sidebar_layout::hover_fill(theme))))
                                 .w_full()
                                 .h(px(28.))
                                 .px_2()
@@ -1385,15 +1387,9 @@ where
     let color = if active { theme.selection_text() } else { theme.text_muted };
     let icon_el = svg().path(icon_path).size(px(16.)).text_color(color);
 
-    if active {
-        // The background is the sliding thumb behind the tab pair (see `SlideThumb`); a
-        // lone active button such as an action stays unfilled.
-        base.rounded(px(6.)).child(icon_el)
-    } else {
-        base.rounded(px(6.))
-
-            .child(icon_el)
-    }
+    base.rounded(px(6.))
+        .when(cfg!(target_os = "macos") && !active, |el| el.hover(|s| s.bg(sidebar_layout::hover_fill(theme))))
+        .child(icon_el)
 }
 
 /// Sort key that puts pinned paths first, in the order they were pinned.
@@ -1448,7 +1444,8 @@ fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElemen
     let new_file = params.on_new_file.clone().filter(|_| is_dir);
     let new_outline = params.on_new_outline.clone().filter(|_| is_dir);
     let new_folder = params.on_new_folder.clone().filter(|_| is_dir);
-    element.context_menu(move |mut menu, _, _| {
+    element.when(cfg!(target_os = "macos"), |el| el.hover(|s| s.bg(sidebar_layout::hover_fill(theme))))
+        .context_menu(move |mut menu, _, _| {
         if let Some(callback) = &new_file {
             let callback = callback.clone(); let path = path.clone();
             menu = menu.item(PopupMenuItem::new(strings.new_file)

@@ -5037,7 +5037,7 @@ impl Render for WorkspaceView {
             .when(show_drawer, |body| {
                 let on_select_heading_drawer = on_select_heading.clone();
                 body.child(
-                    sidebar_layout::sidebar(self.visible_drawer_width())
+                    sidebar_layout::sidebar(self.visible_drawer_width(), theme)
                         .id("animated_drawer")
                         .child(
                             div()
