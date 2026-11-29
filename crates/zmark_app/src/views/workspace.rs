@@ -120,7 +120,7 @@ impl gpui_component::scroll::ScrollbarHandle for EditorScrollbarHandle {
 /// sidebar slide and block-edit transitions.
 const FOLDER_MOTION_BASE_MS: u64 = 120;
 const FOLDER_MOTION_PER_ROW_MS: u64 = 8;
-const FOLDER_MOTION_MIN_MS: u64 = 160;
+const FOLDER_MOTION_MIN_MS: u64 = 220;
 const FOLDER_MOTION_MAX_MS: u64 = 450;
 
 fn folder_motion_ms(rows: usize) -> u64 {
@@ -4369,7 +4369,8 @@ impl Render for WorkspaceView {
         for (path, (expanded, rows)) in folder_targets {
             let transition = self.folder_transitions.entry(path.clone()).or_default();
             let target = if expanded { 1.0 } else { 0.0 };
-            let policy = gpui_base::motion::Transition::new(std::time::Duration::from_millis(folder_motion_ms(rows))).ease(gpui::ease_out_quint());
+            let policy = gpui_base::motion::Transition::new(std::time::Duration::from_millis(folder_motion_ms(rows)))
+                .ease(|t| t * t * (3.0 - 2.0 * t));
             let value = transition.sample(target, policy, window, cx);
             folder_values.insert(path, value.value);
         }
@@ -6164,8 +6165,8 @@ mod scroll_tests {
 
     #[test]
     fn folder_motion_grows_with_rows_within_bounds() {
-        assert_eq!(folder_motion_ms(0), 160);
-        assert_eq!(folder_motion_ms(5), 160);
+        assert_eq!(folder_motion_ms(0), 220);
+        assert_eq!(folder_motion_ms(5), 220);
         assert_eq!(folder_motion_ms(20), 280);
         assert!(folder_motion_ms(30) > folder_motion_ms(20));
         assert_eq!(folder_motion_ms(500), 450);
