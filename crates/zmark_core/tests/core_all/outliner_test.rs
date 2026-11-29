@@ -105,3 +105,44 @@ fn invalid_hierarchies_and_mirror_cycles_are_rejected() {
     o.nodes[1].mirror = Some(o.nodes[0].id.clone());
     assert!(o.validate().is_err());
 }
+
+#[test]
+fn collapse_respects_focused_root_and_preserves_every_node_text() {
+    let mut outline =
+        Outline::import_markdown("- 父节点\n  - 子节点\n    - 孙节点🙂\n  - 第二个子节点\n- 末尾");
+    let before = outline
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.text.clone()))
+        .collect::<Vec<_>>();
+    let root = outline.nodes[0].id.clone();
+    assert_eq!(outline.visible_indices(Some(&root)), vec![0, 1, 2, 3]);
+    outline.nodes[0].collapsed = true;
+    assert_eq!(outline.visible_indices(Some(&root)), vec![0]);
+    assert_eq!(outline.visible_indices(None), vec![0, 4]);
+    outline.nodes[0].collapsed = false;
+    assert_eq!(outline.visible_indices(Some(&root)), vec![0, 1, 2, 3]);
+    assert_eq!(
+        outline
+            .nodes
+            .iter()
+            .map(|n| (n.id.clone(), n.text.clone()))
+            .collect::<Vec<_>>(),
+        before
+    );
+}
+
+#[test]
+fn reopening_ancestor_keeps_nested_fold_state_and_siblings() {
+    let mut outline = Outline::import_markdown("- A\n  - B\n    - C\n  - D\n- E");
+    outline.nodes[1].collapsed = true;
+    assert_eq!(outline.visible_indices(None), vec![0, 1, 3, 4]);
+    outline.nodes[0].collapsed = true;
+    assert_eq!(outline.visible_indices(None), vec![0, 4]);
+    outline.nodes[0].collapsed = false;
+    assert_eq!(outline.visible_indices(None), vec![0, 1, 3, 4]);
+    let nested = outline.nodes[1].id.clone();
+    assert_eq!(outline.visible_indices(Some(&nested)), vec![1]);
+    outline.nodes[1].collapsed = false;
+    assert_eq!(outline.visible_indices(Some(&nested)), vec![1, 2]);
+}

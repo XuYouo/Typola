@@ -60,6 +60,25 @@ impl Outline {
             .find(|&j| self.nodes[j].depth <= self.nodes[i].depth)
             .unwrap_or(self.nodes.len())
     }
+    /// Visible rows in tree order. A focused root obeys the same collapse state
+    /// as every other branch; descendant flags survive folding an ancestor.
+    pub fn visible_indices(&self, zoom: Option<&str>) -> Vec<usize> {
+        let root = zoom.and_then(|id| self.index(id));
+        let range = root.unwrap_or(0)..root.map_or(self.nodes.len(), |i| self.end(i));
+        let mut rows = Vec::new();
+        let mut hidden_until = 0;
+        for i in range {
+            if i < hidden_until {
+                continue;
+            }
+            rows.push(i);
+            if self.nodes[i].collapsed {
+                hidden_until = self.end(i);
+            }
+        }
+        rows
+    }
+
     pub fn source(&self, i: usize) -> usize {
         self.nodes[i]
             .mirror

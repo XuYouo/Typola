@@ -1,12 +1,21 @@
 //! The outline canvas uses the workspace palette, native text inputs and file lifecycle.
 use super::*;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    Sizable,
+};
 use zmark_core::outliner::{Node, Outline};
 
 #[derive(Default)]
 pub(super) struct OutlinerView {
     document: Option<crate::state::DocKey>,
     selected: Option<String>,
+    editing: bool,
+    input_node: Option<String>,
+    details_open: bool,
+    search_open: bool,
     zoom: Option<String>,
     input: Option<Entity<InputState>>,
     note: Option<Entity<TextareaState>>,
@@ -144,6 +153,7 @@ impl WorkspaceView {
             return;
         };
         self.outliner.selected = Some(outline.nodes[i].id.clone());
+        self.outliner.input_node = self.outliner.selected.clone();
         let n = &outline.nodes[outline.source(i)];
         let text = n.text.clone();
         let note = n.note.clone();
@@ -156,6 +166,7 @@ impl WorkspaceView {
     }
     fn outline_select(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.outliner.multiple.clear();
+        self.outliner.editing = true;
         self.outliner.selected = Some(id);
         self.outliner.last_typing = None;
         self.outline_sync_inputs(window, cx);
@@ -170,7 +181,7 @@ impl WorkspaceView {
         };
         let Some(i) = self
             .outliner
-            .selected
+            .input_node
             .as_deref()
             .and_then(|id| outline.index(id))
         else {
@@ -223,10 +234,6 @@ impl WorkspaceView {
                         outline.nodes[j].done = Some(outline.nodes[j].done != Some(true));
                     }
                     "fold" => outline.nodes[i].collapsed = !outline.nodes[i].collapsed,
-                    "check" => {
-                        let source = outline.source(i);
-                        outline.nodes[source].done = Some(outline.nodes[source].done != Some(true));
-                    }
                     "star" => outline.nodes[i].starred = !outline.nodes[i].starred,
                     _ => {}
                 }
@@ -239,6 +246,17 @@ impl WorkspaceView {
         }
         match action {
             "add" => {
+                if self.outliner.zoom.as_deref() == Some(outline.nodes[i].id.as_str()) {
+                    self.outliner.zoom = (0..i)
+                        .rev()
+                        .find(|&j| outline.nodes[j].depth < outline.nodes[i].depth)
+                        .map(|j| outline.nodes[j].id.clone());
+                }
+                self.outliner.query.clear();
+                self.outliner.search_open = false;
+                if let Some(search) = &self.outliner.search {
+                    search.update(cx, |s, cx| s.set_value("", window, cx));
+                }
                 let id = outline.insert_after(i);
                 self.outline_commit(outline, false, cx);
                 self.outline_select(id, window, cx);
@@ -269,6 +287,10 @@ impl WorkspaceView {
                     Some(true) => None,
                 };
             }
+            "check" => {
+                let source = outline.source(i);
+                outline.nodes[source].done = Some(outline.nodes[source].done != Some(true));
+            }
             "star" => outline.nodes[i].starred = !outline.nodes[i].starred,
             "delete" => {
                 outline.delete(i);
@@ -278,18 +300,16 @@ impl WorkspaceView {
                     .map(|n| n.id.clone());
             }
             "zoom" => {
-                self.outliner.zoom = Some(outline.nodes[i].id.clone());
-                self.outline_sync_inputs(window, cx);
-                self.outliner.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
+                let id = outline.nodes[i].id.clone();
+                self.outline_zoom(Some(id), window, cx);
                 return;
             }
             "home" => {
-                self.outliner.zoom = None;
-                cx.notify();
+                self.outline_zoom(None, window, cx);
                 return;
             }
             "link" | "mirror" => {
+                self.outliner.search_open = true;
                 self.outliner.picker = Some(action == "mirror");
                 self.outliner.query.clear();
                 if let Some(input) = &self.outliner.search {
@@ -327,6 +347,8 @@ impl WorkspaceView {
         cx.notify();
     }
     pub(super) fn focus_outline_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outliner.search_open = true;
+        cx.notify();
         if let Some(input) = &self.outliner.search {
             input.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -393,6 +415,12 @@ impl WorkspaceView {
             return;
         }
         let tail = text.split_off(cursor);
+        if self.outliner.zoom.as_deref() == Some(outline.nodes[i].id.as_str()) {
+            self.outliner.zoom = (0..i)
+                .rev()
+                .find(|&j| outline.nodes[j].depth < outline.nodes[i].depth)
+                .map(|j| outline.nodes[j].id.clone());
+        }
         let id = outline.insert_after(i);
         let next = outline.index(&id).unwrap();
         outline.nodes[next].text = tail;
@@ -578,29 +606,166 @@ impl WorkspaceView {
         })
         .detach();
     }
-    fn outline_button(
-        &self,
-        id: &'static str,
-        label: &'static str,
-        action: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let theme = &self.state.theme;
-        div()
-            .id(id)
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_size(px(12.))
-            .text_color(theme.text_muted)
-            .hover(|s| s.bg(theme.hover_bg()).text_color(theme.text_primary))
-            .on_click(
-                cx.listener(move |this, _, window, cx| this.outline_action(action, window, cx)),
-            )
-            .child(label)
-            .into_any_element()
+    fn outline_toggle_fold(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut outline) = self.state.doc().outline.clone() else {
+            return;
+        };
+        let Some(i) = outline.index(id) else {
+            return;
+        };
+        let end = outline.end(i);
+        if end == i + 1 {
+            return;
+        }
+        outline.nodes[i].collapsed = !outline.nodes[i].collapsed;
+        let hides_editor = outline.nodes[i].collapsed
+            && self
+                .outliner
+                .selected
+                .as_deref()
+                .and_then(|id| outline.index(id))
+                .is_some_and(|selected| selected > i && selected < end);
+        self.outline_commit(outline, false, cx);
+        if hides_editor {
+            self.outliner.selected = Some(id.to_owned());
+            self.outliner.editing = false;
+            self.outliner.multiple.clear();
+            self.outline_sync_inputs(window, cx);
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
     }
+
+    fn outline_zoom(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.outliner.zoom = id.clone();
+        self.outliner.editing = false;
+        self.outliner.details_open = false;
+        self.outliner.multiple.clear();
+        if let Some(id) = id {
+            self.outliner.selected = Some(id.clone());
+            if let Some(mut outline) = self.state.doc().outline.clone() {
+                if let Some(i) = outline.index(&id) {
+                    if outline.nodes[i].collapsed {
+                        outline.nodes[i].collapsed = false;
+                        self.outline_commit(outline, false, cx);
+                    }
+                }
+            }
+        }
+        self.outline_sync_inputs(window, cx);
+        window.focus(&self.focus_handle, cx);
+        self.outliner.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn outline_menu_action(
+        &mut self,
+        action: &'static str,
+        node: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == "fold" && self.outliner.multiple.len() < 2 {
+            if let Some(id) = node {
+                self.outline_toggle_fold(id, window, cx);
+                return;
+            }
+        }
+        let same_node = node.is_none_or(|id| self.outliner.selected.as_deref() == Some(id));
+        if let Some(id) = node {
+            if self
+                .state
+                .doc()
+                .outline
+                .as_ref()
+                .is_none_or(|o| o.index(id).is_none())
+            {
+                return;
+            }
+            if !self.outliner.multiple.contains(id) {
+                self.outliner.multiple.clear();
+            }
+            self.outliner.selected = Some(id.to_owned());
+            self.outliner.editing = false;
+            self.outline_sync_inputs(window, cx);
+        }
+        match action {
+            "search" => self.focus_outline_search(window, cx),
+            "note" => {
+                self.outliner.details_open = !same_node || !self.outliner.details_open;
+                if self.outliner.details_open {
+                    if let Some(note) = &self.outliner.note {
+                        note.update(cx, |s, cx| s.focus(window, cx));
+                    }
+                }
+            }
+            "import" => self.outline_import(cx),
+            "export_md" => self.outline_export(false, cx),
+            "export_opml" => self.outline_export(true, cx),
+            "save_as" => self.outline_save_as(cx),
+            "undo" => self.outline_history(false, window, cx),
+            "redo" => self.outline_history(true, window, cx),
+            _ => self.outline_action(action, window, cx),
+        }
+        cx.notify();
+    }
+
+    fn outline_menu(
+        view: WeakEntity<Self>,
+        mut menu: PopupMenu,
+        node: Option<String>,
+    ) -> PopupMenu {
+        let items: &[(&str, &str)] = if node.is_some() {
+            &[
+                ("新建同级节点", "add"),
+                ("添加子节点", "child"),
+                ("展开 / 折叠", "fold"),
+                ("聚焦节点", "zoom"),
+                ("", ""),
+                ("编辑备注与链接", "note"),
+                ("任务状态", "task"),
+                ("收藏 / 取消收藏", "star"),
+                ("链接到节点…", "link"),
+                ("创建镜像…", "mirror"),
+                ("", ""),
+                ("缩进", "indent"),
+                ("反缩进", "outdent"),
+                ("上移", "up"),
+                ("下移", "down"),
+                ("删除节点", "delete"),
+            ]
+        } else {
+            &[
+                ("新建节点", "add"),
+                ("今日日记", "journal"),
+                ("搜索节点…", "search"),
+                ("备注与链接", "note"),
+                ("", ""),
+                ("撤销", "undo"),
+                ("重做", "redo"),
+                ("", ""),
+                ("导入 Markdown / OPML…", "import"),
+                ("导出 Markdown…", "export_md"),
+                ("导出 OPML…", "export_opml"),
+                ("另存为…", "save_as"),
+            ]
+        };
+        for &(label, action) in items {
+            if label.is_empty() {
+                menu = menu.separator();
+                continue;
+            }
+            let view = view.clone();
+            let node = node.clone();
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.outline_menu_action(action, node.as_deref(), window, cx)
+                });
+            }));
+        }
+        menu
+    }
+
     pub(super) fn render_outliner(
         &mut self,
         window: &mut Window,
@@ -650,6 +815,8 @@ impl WorkspaceView {
                         if *secondary {
                             this.outline_action("task", window, cx);
                         } else if *shift {
+                            this.outliner.details_open = true;
+                            cx.notify();
                             if let Some(note) = &this.outliner.note {
                                 note.update(cx, |s, cx| s.focus(window, cx));
                             }
@@ -720,231 +887,92 @@ impl WorkspaceView {
             .and_then(|id| outline.index(id));
         let picker = self.outliner.picker.is_some();
         let searching = !self.outliner.query.is_empty();
-        let range = if picker || searching {
-            0..outline.nodes.len()
+        let visible = if picker || searching {
+            (0..outline.nodes.len())
+                .filter(|&i| outline.matches(i, &self.outliner.query))
+                .collect::<Vec<_>>()
         } else {
-            zoom.map_or(0, |i| i)..zoom.map_or(outline.nodes.len(), |i| outline.end(i))
+            outline.visible_indices(self.outliner.zoom.as_deref())
         };
-        let mut visible = Vec::new();
-        let mut skip = 0;
-        for i in range {
-            if searching || picker {
-                if outline.matches(i, &self.outliner.query) {
-                    visible.push(i);
-                }
-            } else if i >= skip {
-                visible.push(i);
-                if outline.nodes[i].collapsed && Some(i) != zoom {
-                    skip = outline.end(i);
+        if !picker && !searching {
+            if let Some(selected) = self
+                .outliner
+                .selected
+                .as_deref()
+                .and_then(|id| outline.index(id))
+            {
+                if !visible.contains(&selected) {
+                    let parent = visible
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|&i| i < selected && selected < outline.end(i))
+                        .or_else(|| visible.first().copied());
+                    if let Some(parent) = parent {
+                        self.outliner.selected = Some(outline.nodes[parent].id.clone());
+                        self.outliner.editing = false;
+                        self.outliner.multiple.clear();
+                        self.outline_sync_inputs(window, cx);
+                        window.focus(&self.focus_handle, cx);
+                    }
                 }
             }
         }
         self.outliner.visible = visible.clone();
-        let visible = Arc::new(visible);
         let model = Arc::new(outline);
-        let model_rows = model.clone();
-        let row_indices = visible.clone();
         let base_depth = zoom.map_or(0, |i| model.nodes[i].depth);
+        let font_size = self.state.preferences.font_size;
+        let line_height = zmark_core::config::Preferences::sanitize_line_height(
+            self.state.preferences.line_height,
+        );
+        let row_height = (font_size * line_height + 10.).max(36.);
+        let rows = Arc::new(visible);
+        let row_model = model.clone();
+        let row_indices = rows.clone();
         let list = uniform_list(
             "outline_rows",
-            visible.len(),
-            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            rows.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 range
                     .map(|row| {
-                        let i = row_indices[row];
-                        let n = &model_rows.nodes[i];
-                        let value = &model_rows.nodes[model_rows.source(i)];
-                        let id = n.id.clone();
-                        let edit_id = id.clone();
-                        let zoom_id = id.clone();
-                        let fold_id = id.clone();
-                        let drop_id = id.clone();
-                        let check_id = id.clone();
-                        let selected = this.outliner.selected.as_deref() == Some(id.as_str());
-                        let marked = selected || this.outliner.multiple.contains(&id);
-                        let theme = &this.state.theme;
-                        let depth = if picker || searching {
-                            n.depth.min(4)
-                        } else {
-                            n.depth.saturating_sub(base_depth).min(20)
-                        };
-                        div()
-                            .id(SharedString::from(format!("outline-{id}")))
-                            .h(px(38.))
-                            .pl(px(12. + depth as f32 * 22.))
-                            .pr_3()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .rounded_md()
-                            .when(marked && !picker, |s| s.bg(theme.control_selection_bg()))
-                            .hover(|s| s.bg(theme.hover_bg()))
-                            .on_drag(
-                                DraggedNode {
-                                    id: id.clone(),
-                                    document: this.state.active.clone().unwrap(),
-                                    label: value.text.chars().take(45).collect(),
-                                    bg: theme.surface,
-                                    text: theme.text_primary,
-                                },
-                                |d, _, _, cx| cx.new(|_| d.clone()),
-                            )
-                            .on_drop(cx.listener(move |this, drag: &DraggedNode, window, cx| {
-                                if this.state.active.as_ref() != Some(&drag.document) {
-                                    return;
-                                }
-                                let Some(mut o) = this.state.doc().outline.clone() else {
-                                    return;
-                                };
-                                let (Some(from), Some(to)) = (o.index(&drag.id), o.index(&drop_id))
-                                else {
-                                    return;
-                                };
-                                let end = o.end(from);
-                                if (from..end).contains(&to) {
-                                    return;
-                                }
-                                let depth =
-                                    o.nodes[to].depth as isize - o.nodes[from].depth as isize;
-                                if o.nodes[from..end]
-                                    .iter()
-                                    .any(|n| n.depth as isize + depth > 128)
-                                {
-                                    return;
-                                }
-                                let dest = o.end(to);
-                                let mut branch: Vec<_> = o.nodes.drain(from..end).collect();
-                                for n in &mut branch {
-                                    n.depth = (n.depth as isize + depth) as usize;
-                                }
-                                let dest = if dest > end {
-                                    dest - (end - from)
-                                } else {
-                                    dest
-                                };
-                                o.nodes.splice(dest..dest, branch);
-                                this.outline_commit(o, false, cx);
-                                this.outline_sync_inputs(window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("fold-{id}")))
-                                    .w(px(18.))
-                                    .cursor_pointer()
-                                    .text_color(theme.text_muted)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.outliner.selected = Some(fold_id.clone());
-                                        this.outline_action("fold", window, cx);
-                                    }))
-                                    .child(if model_rows.end(i) > i + 1 {
-                                        if n.collapsed {
-                                            "▸"
-                                        } else {
-                                            "▾"
-                                        }
-                                    } else {
-                                        ""
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("bullet-{id}")))
-                                    .w(px(20.))
-                                    .cursor_pointer()
-                                    .text_color(theme.accent)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.outliner.selected = Some(zoom_id.clone());
-                                        this.outline_action("zoom", window, cx);
-                                    }))
-                                    .child(if n.mirror.is_some() {
-                                        "◇"
-                                    } else if n.starred {
-                                        "★"
-                                    } else {
-                                        "•"
-                                    }),
-                            )
-                            .when_some(value.done, |el, done| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("check-{id}")))
-                                        .w(px(20.))
-                                        .cursor_pointer()
-                                        .text_color(theme.accent)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.outliner.selected = Some(check_id.clone());
-                                            this.outline_action("check", window, cx);
-                                        }))
-                                        .child(if done { "☑" } else { "☐" }),
-                                )
-                            })
-                            .child(if selected && !picker && this.outliner.multiple.len() < 2 {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(crate::views::drawer::render_input(
-                                        this.outliner.input.as_ref().unwrap(),
-                                        false,
-                                    ))
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .id(SharedString::from(format!("text-{id}")))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .cursor_text()
-                                    .text_size(px(14.))
-                                    .text_color(if value.done == Some(true) {
-                                        theme.text_muted
-                                    } else {
-                                        theme.text_primary
-                                    })
-                                    .on_click(cx.listener(
-                                        move |this, event: &ClickEvent, window, cx| {
-                                            if picker {
-                                                this.outline_pick(edit_id.clone(), window, cx);
-                                            } else if event.modifiers().shift {
-                                                if let Some(o) = &this.state.doc().outline {
-                                                    if let (Some(a), Some(b)) = (
-                                                        this.outliner
-                                                            .selected
-                                                            .as_deref()
-                                                            .and_then(|id| o.index(id)),
-                                                        o.index(&edit_id),
-                                                    ) {
-                                                        this.outliner.multiple = o.nodes
-                                                            [a.min(b)..=a.max(b)]
-                                                            .iter()
-                                                            .map(|n| n.id.clone())
-                                                            .collect();
-                                                    }
-                                                }
-                                                cx.notify();
-                                            } else {
-                                                this.outline_select(edit_id.clone(), window, cx);
-                                            }
-                                        },
-                                    ))
-                                    .child(outline_text(&value.text, None, theme))
-                                    .into_any_element()
-                            })
-                            .into_any_element()
+                        this.render_outline_row(
+                            &row_model,
+                            row_indices[row],
+                            base_depth,
+                            picker,
+                            searching,
+                            font_size,
+                            row_height,
+                            window,
+                            cx,
+                        )
                     })
-                    .collect()
+                    .collect::<Vec<_>>()
             }),
         )
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::FitList)
         .track_scroll(&self.outliner.scroll)
         .size_full();
+
         let mut breadcrumbs = div()
+            .min_w_0()
+            .flex_1()
             .flex()
             .items_center()
-            .gap_1()
-            .child(self.outline_button("outline_home", "全部节点", "home", cx));
+            .gap_2()
+            .text_size(px(12.))
+            .text_color(theme.text_muted);
         if let Some(i) = zoom {
+            breadcrumbs = breadcrumbs.child(
+                div()
+                    .id("outline_home")
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(theme.text_primary))
+                    .child("全部节点")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.outline_zoom(None, window, cx)),
+                    ),
+            );
             let mut chain = vec![i];
             let mut depth = model.nodes[i].depth;
             for j in (0..i).rev() {
@@ -955,189 +983,568 @@ impl WorkspaceView {
             }
             for j in chain.into_iter().rev() {
                 let id = model.nodes[j].id.clone();
-                breadcrumbs = breadcrumbs
-                    .child(div().text_color(theme.text_muted).child("/"))
+                let value = &model.nodes[model.source(j)];
+                breadcrumbs = breadcrumbs.child(div().child("/")).child(
+                    div()
+                        .id(SharedString::from(format!("crumb-{id}")))
+                        .max_w(px(160.))
+                        .truncate()
+                        .cursor_pointer()
+                        .child(if value.text.is_empty() {
+                            "未命名节点".to_owned()
+                        } else {
+                            value.text.clone()
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.outline_zoom(Some(id.clone()), window, cx)
+                        })),
+                );
+            }
+        }
+        let view = cx.entity().downgrade();
+        let more = Button::new("outline_more")
+            .label("···")
+            .ghost()
+            .small()
+            .tooltip("大纲操作")
+            .dropdown_menu(move |menu, _, _| Self::outline_menu(view.clone(), menu, None));
+        let header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .mb_2()
+            .child(breadcrumbs)
+            .child(more);
+        let mut content = div()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .max_w(px(self.state.preferences.max_column_width + 56.))
+            .flex()
+            .flex_col()
+            .child(header);
+        if self.outliner.search_open || picker {
+            content = content.child(
+                div()
+                    .id("outline_search_row")
+                    .w_full()
+                    .mb_3()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(theme.hover_bg())
                     .child(
                         div()
-                            .id(SharedString::from(format!("crumb-{id}")))
-                            .max_w(px(160.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(crate::views::drawer::render_input(
+                                self.outliner.search.as_ref().unwrap(),
+                                false,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("outline_close_search")
+                            .size(px(24.))
+                            .cursor_pointer()
+                            .text_color(theme.text_muted)
+                            .child("×")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_outline_search(window, cx)
+                            })),
+                    ),
+            );
+        }
+        if picker {
+            content = content.child(
+                div()
+                    .mb_2()
+                    .text_size(px(12.))
+                    .text_color(theme.text_muted)
+                    .child(if self.outliner.picker == Some(true) {
+                        "选择镜像来源"
+                    } else {
+                        "选择链接目标"
+                    }),
+            );
+        }
+        content = content.child(div().w_full().flex_1().min_h_0().child(if rows.is_empty() {
+            div()
+                .w_full()
+                .py_6()
+                .text_color(theme.text_muted)
+                .text_size(px(font_size))
+                .child("没有匹配的节点")
+                .into_any_element()
+        } else {
+            list.into_any_element()
+        }));
+        if self.outliner.details_open {
+            let mut details = div()
+                .id("outline_details")
+                .w_full()
+                .max_h(px(210.))
+                .overflow_y_scroll()
+                .py_3()
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .gap_2();
+            details = details.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(theme.text_muted)
+                    .child("备注与链接")
+                    .child(
+                        div()
+                            .id("outline_close_details")
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.outliner.details_open = false;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
+            if let Some(i) = self
+                .outliner
+                .selected
+                .as_deref()
+                .and_then(|id| model.index(id))
+            {
+                let n = &model.nodes[model.source(i)];
+                details = details.child(
+                    Textarea::new(self.outliner.note.as_ref().unwrap())
+                        .h(px(80.))
+                        .appearance(false),
+                );
+                let mut links = div().flex().flex_wrap().gap_2();
+                let mut targets = model
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, node)| {
+                        n.text.contains(&format!("[[{}", node.id))
+                            || n.text.contains(&format!("(#{})", node.id))
+                    })
+                    .map(|(j, _)| (j, "↗"))
+                    .collect::<Vec<_>>();
+                targets.extend(
+                    model
+                        .backlinks(&model.nodes[i].id)
+                        .into_iter()
+                        .map(|j| (j, "↙")),
+                );
+                for (j, arrow) in targets {
+                    let id = model.nodes[j].id.clone();
+                    let label = model.nodes[model.source(j)].text.clone();
+                    links = links.child(
+                        div()
+                            .id(SharedString::from(format!("link-{arrow}-{id}")))
+                            .max_w(px(240.))
                             .truncate()
                             .cursor_pointer()
                             .text_size(px(12.))
-                            .child(model.nodes[j].text.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.outliner.zoom = Some(id.clone());
-                                cx.notify();
+                            .text_color(theme.accent)
+                            .child(format!("{arrow} {label}"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.outline_zoom(Some(id.clone()), window, cx)
                             })),
                     );
+                }
+                details = details.child(links);
             }
+            content = content.child(details);
         }
-        let mut details = div()
+        div()
+            .id("outliner_canvas")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
             .flex()
-            .flex_col()
-            .gap_2()
-            .px_5()
-            .py_3()
-            .border_t_1()
-            .border_color(theme.border)
-            .flex_shrink_0();
-        if let Some(i) = self
-            .outliner
-            .selected
-            .as_deref()
-            .and_then(|id| model.index(id))
-        {
-            let n = &model.nodes[model.source(i)];
-            details = details
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.text_muted)
-                        .child("节点备注 · 支持 Markdown"),
-                )
-                .child(
-                    Textarea::new(self.outliner.note.as_ref().unwrap())
-                        .h(px(64.))
-                        .appearance(false),
-                );
-            let mut links = div().flex().flex_wrap().gap_2();
-            for (j, node) in model.nodes.iter().enumerate().filter(|(_, node)| {
-                n.text.contains(&format!("[[{}", node.id))
-                    || n.text.contains(&format!("(#{})", node.id))
-            }) {
-                let id = node.id.clone();
-                links = links.child(
-                    div()
-                        .id(SharedString::from(format!("out-{id}")))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(theme.accent)
-                        .child(format!("↗ {}", model.nodes[model.source(j)].text))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.outliner.zoom = Some(id.clone());
-                            this.outline_select(id.clone(), window, cx);
-                        })),
-                );
-            }
-            for j in model.backlinks(&model.nodes[i].id) {
-                let id = model.nodes[j].id.clone();
-                links = links.child(
-                    div()
-                        .id(SharedString::from(format!("back-{id}")))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(theme.text_muted)
-                        .child(format!("↙ {}", model.nodes[j].text))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.outliner.zoom = Some(id.clone());
-                            this.outline_select(id.clone(), window, cx);
-                        })),
-                );
-            }
-            details = details.child(links);
-        }
-        let mut toolbar = div()
+            .justify_center()
+            .px(px(40.))
+            .pt(px(20.))
+            .pb_4()
+            .bg(theme.bg)
+            .text_color(theme.text_primary)
+            .font_family(crate::platform::ui_font())
+            .capture_key_down(cx.listener(Self::outline_key_down))
+            .child(content)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_outline_row(
+        &mut self,
+        model: &Outline,
+        i: usize,
+        base_depth: usize,
+        picker: bool,
+        searching: bool,
+        font_size: f32,
+        row_height: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let n = &model.nodes[i];
+        let value = &model.nodes[model.source(i)];
+        let id = n.id.clone();
+        let selected = self.outliner.selected.as_deref() == Some(id.as_str());
+        let multiple = self.outliner.multiple.contains(&id);
+        let editing = selected
+            && self.outliner.editing
+            && !picker
+            && self.outliner.multiple.len() < 2
+            && self
+                .outliner
+                .input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let theme = self.state.theme.clone();
+        let depth = if searching || picker {
+            n.depth.min(4)
+        } else {
+            n.depth.saturating_sub(base_depth).min(20)
+        };
+        let fold_id = id.clone();
+        let zoom_id = id.clone();
+        let check_id = id.clone();
+        let edit_id = id.clone();
+        let drop_id = id.clone();
+        let context_id = id.clone();
+        let view = cx.entity().downgrade();
+        let mut row = div()
+            .id(SharedString::from(format!("outline-{id}")))
+            .w_full()
+            .min_w_0()
+            .h(px(row_height))
+            .pl(px(depth as f32 * 22.))
+            .pr_2()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap_1()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border);
-        for (id, label, action) in [
-            ("oa", "＋ 节点", "add"),
-            ("oc", "子节点", "child"),
-            ("oi", "缩进", "indent"),
-            ("oo", "反缩进", "outdent"),
-            ("ou", "上移", "up"),
-            ("od", "下移", "down"),
-            ("ot", "任务", "task"),
-            ("os", "收藏", "star"),
-            ("ol", "链接", "link"),
-            ("om", "镜像", "mirror"),
-            ("oj", "今日日记", "journal"),
-            ("ox", "删除", "delete"),
-        ] {
-            toolbar = toolbar.child(self.outline_button(id, label, action, cx));
-        }
-        toolbar = toolbar
-            .child(
-                div()
-                    .id("outline_save_as")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("另存为")
-                    .on_click(cx.listener(|this, _, _, cx| this.outline_save_as(cx))),
-            )
-            .child(
-                div()
-                    .id("outline_undo")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("撤销")
-                    .on_click(cx.listener(|this, _, w, cx| this.outline_history(false, w, cx))),
-            )
-            .child(
-                div()
-                    .id("outline_redo")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("重做")
-                    .on_click(cx.listener(|this, _, w, cx| this.outline_history(true, w, cx))),
-            )
-            .child(
-                div()
-                    .id("outline_import")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("导入")
-                    .on_click(cx.listener(|this, _, _, cx| this.outline_import(cx))),
-            )
-            .child(
-                div()
-                    .id("outline_export_md")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("导出 MD")
-                    .on_click(cx.listener(|this, _, _, cx| this.outline_export(false, cx))),
-            )
-            .child(
-                div()
-                    .id("outline_export_opml")
-                    .px_2()
-                    .cursor_pointer()
-                    .text_xs()
-                    .child("导出 OPML")
-                    .on_click(cx.listener(|this, _, _, cx| this.outline_export(true, cx))),
-            );
-        div().id("outliner_canvas").size_full().min_h_0().flex().flex_col().bg(theme.bg).text_color(theme.text_primary)
-            .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx| {
-                let m=event.keystroke.modifiers; let key=event.keystroke.key.as_str();
-                let editing=this.outliner.input.as_ref().is_some_and(|i|i.read(cx).focus_handle(cx).is_focused(window));
-                if editing && this.outliner.input.clone().is_some_and(|input|input.update(cx,|state,cx|state.marked_text_range(window,cx).is_some())) {return;}
-                let action=if m.secondary(cx) && m.shift {match key {"up"=>Some("up"),"down"=>Some("down"),_=>None}}
-                    else if editing && key=="tab" && !m.control && !m.platform && !m.alt {Some(if m.shift {"outdent"} else {"indent"})} else {None};
-                if let Some(action)=action {this.outline_action(action,window,cx);cx.stop_propagation();window.prevent_default();}
-                else if m.secondary(cx) && key=="z" {this.outline_history(m.shift,window,cx);cx.stop_propagation();window.prevent_default();}
-                else if editing && key=="backspace" && !m.secondary(cx) && this.outliner.input.as_ref().is_some_and(|i|i.read(cx).cursor()==0 && i.read(cx).selected_range().is_empty()) {this.outline_merge_previous(window,cx);cx.stop_propagation();window.prevent_default();}
-                else if editing && !m.secondary(cx) && matches!(key,"up"|"down") {
-                    if let Some(o)=&this.state.doc().outline {if let Some(i)=this.outliner.selected.as_deref().and_then(|id|o.index(id)) {let row=this.outliner.visible.iter().position(|v|*v==i).unwrap_or(0);let row=if key=="up"{row.saturating_sub(1)}else{(row+1).min(this.outliner.visible.len().saturating_sub(1))};if let Some(next)=this.outliner.visible.get(row) {let id=o.nodes[*next].id.clone();this.outline_select(id,window,cx);this.outliner.scroll.scroll_to_item(row,ScrollStrategy::Top);}}}cx.stop_propagation();window.prevent_default();
+            .rounded_md()
+            .when(multiple && !picker, |s| s.bg(theme.control_selection_bg()))
+            .on_drop(cx.listener(move |this, drag: &DraggedNode, window, cx| {
+                if this.state.active.as_ref() != Some(&drag.document) {
+                    return;
                 }
-                else if key=="escape" {this.outliner.picker=None;this.outliner.query.clear();if let Some(input)=&this.outliner.search {input.update(cx,|s,cx|s.set_value("",window,cx));}cx.notify();}
+                let Some(mut o) = this.state.doc().outline.clone() else {
+                    return;
+                };
+                let (Some(from), Some(to)) = (o.index(&drag.id), o.index(&drop_id)) else {
+                    return;
+                };
+                let end = o.end(from);
+                if (from..end).contains(&to) {
+                    return;
+                }
+                let depth = o.nodes[to].depth as isize - o.nodes[from].depth as isize;
+                if o.nodes[from..end]
+                    .iter()
+                    .any(|n| n.depth as isize + depth > 128)
+                {
+                    return;
+                }
+                let dest = o.end(to);
+                let mut branch: Vec<_> = o.nodes.drain(from..end).collect();
+                for n in &mut branch {
+                    n.depth = (n.depth as isize + depth) as usize;
+                }
+                let dest = if dest >= end {
+                    dest - (end - from)
+                } else {
+                    dest
+                };
+                o.nodes.splice(dest..dest, branch);
+                this.outline_commit(o, false, cx);
+                this.outline_sync_inputs(window, cx);
             }))
-            .child(toolbar)
-            .child(div().flex().items_center().justify_between().px_4().py_2().gap_3().child(breadcrumbs).child(div().w(px(280.)).child(crate::views::drawer::render_input(self.outliner.search.as_ref().unwrap(),false))))
-            .when(picker,|s|s.child(div().px_5().py_2().text_size(px(12.)).text_color(theme.accent).child(if self.outliner.picker==Some(true){"选择镜像来源 · 修改任一位置，内容同步更新 · Esc 取消"}else{"选择链接目标 · Esc 取消"})))
-            .child(div().flex_1().min_h_0().child(list))
-            .child(details)
-            .child(div().px_5().py_1().text_size(px(10.)).text_color(theme.text_muted).child(format!("{} 个节点 · Enter 新建 · Tab 缩进 · 拖动排序 · 点击圆点聚焦 · ⌘S 保存 Markdown 与元数据",model.nodes.len())))
-            .into_any_element()
+            .child(
+                div()
+                    .id(SharedString::from(format!("fold-{id}")))
+                    .w(px(16.))
+                    .h(px(row_height))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .text_color(theme.text_muted)
+                    .when(model.end(i) > i + 1 && !picker, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| s.text_color(theme.text_primary))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.outline_toggle_fold(&fold_id, window, cx);
+                            }))
+                    })
+                    .child(if model.end(i) > i + 1 {
+                        if n.collapsed {
+                            "▸"
+                        } else {
+                            "▾"
+                        }
+                    } else {
+                        ""
+                    }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("bullet-{id}")))
+                    .w(px(16.))
+                    .h(px(row_height))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(theme.text_muted)
+                    .on_drag(
+                        DraggedNode {
+                            id: id.clone(),
+                            document: self.state.active.clone().unwrap(),
+                            label: value.text.chars().take(45).collect(),
+                            bg: theme.surface,
+                            text: theme.text_primary,
+                        },
+                        |d, _, _, cx| cx.new(|_| d.clone()),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if picker {
+                            this.outline_pick(zoom_id.clone(), window, cx);
+                        } else {
+                            this.outline_zoom(Some(zoom_id.clone()), window, cx);
+                        }
+                    }))
+                    .child(if n.mirror.is_some() {
+                        "◇"
+                    } else if n.starred {
+                        "★"
+                    } else {
+                        "•"
+                    }),
+            );
+        if let Some(done) = value.done {
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("check-{id}")))
+                    .w(px(20.))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_color(theme.text_muted)
+                    .child(if done { "☑" } else { "☐" })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.outline_menu_action("check", Some(&check_id), window, cx);
+                    })),
+            )
+        }
+        row = row.child(if editing {
+            div()
+                .w_full()
+                .flex_1()
+                .min_w_0()
+                .child(Styled::h(
+                    gpui_component::input::Input::new(self.outliner.input.as_ref().unwrap())
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .w_full()
+                        .min_w_0()
+                        .px_0()
+                        .py_0()
+                        .text_size(px(font_size))
+                        .line_height(px(row_height - 8.))
+                        .font_family(crate::platform::ui_font()),
+                    px(row_height - 4.),
+                ))
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("text-{id}")))
+                .flex_1()
+                .min_w_0()
+                .h(px(row_height))
+                .flex()
+                .items_center()
+                .truncate()
+                .cursor_text()
+                .text_size(px(font_size))
+                .text_color(if value.done == Some(true) || value.text.is_empty() {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                })
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if picker {
+                        this.outline_pick(edit_id.clone(), window, cx);
+                    } else if event.modifiers().shift {
+                        if let Some(o) = &this.state.doc().outline {
+                            if let (Some(a), Some(b)) = (
+                                this.outliner.selected.as_deref().and_then(|id| o.index(id)),
+                                o.index(&edit_id),
+                            ) {
+                                this.outliner.multiple = o.nodes[a.min(b)..=a.max(b)]
+                                    .iter()
+                                    .map(|n| n.id.clone())
+                                    .collect();
+                            }
+                        }
+                        this.outliner.editing = false;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    } else {
+                        this.outline_select(edit_id.clone(), window, cx);
+                    }
+                }))
+                .child(outline_text(&value.text, None, &theme))
+                .into_any_element()
+        });
+        if !value.note.is_empty() || !model.backlinks(&n.id).is_empty() || value.text.contains("[[")
+        {
+            let id = id.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("note-{id}")))
+                    .w(px(18.))
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .text_color(theme.text_muted)
+                    .child("≡")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.outline_menu_action("note", Some(&id), window, cx)
+                    })),
+            );
+        }
+        row.context_menu(move |menu, _, _| {
+            Self::outline_menu(view.clone(), menu, Some(context_id.clone()))
+        })
+        .into_any_element()
+    }
+
+    fn close_outline_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outliner.editing = false;
+        self.outliner.picker = None;
+        self.outliner.search_open = false;
+        self.outliner.query.clear();
+        if let Some(input) = &self.outliner.search {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn outline_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        let editing = self
+            .outliner
+            .input
+            .as_ref()
+            .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window))
+            && self.outliner.editing;
+        let note_editing = self
+            .outliner
+            .note
+            .as_ref()
+            .is_some_and(|i| i.read(cx).focus_handle(cx).is_focused(window));
+        let composing =
+            if editing {
+                self.outliner.input.clone().is_some_and(|i| {
+                    i.update(cx, |s, cx| s.marked_text_range(window, cx).is_some())
+                })
+            } else if note_editing {
+                self.outliner.note.clone().is_some_and(|i| {
+                    i.update(cx, |s, cx| s.marked_text_range(window, cx).is_some())
+                })
+            } else {
+                false
+            };
+        if composing {
+            return;
+        }
+        let action = if editing && m.secondary(cx) && m.shift {
+            match key {
+                "up" => Some("up"),
+                "down" => Some("down"),
+                _ => None,
+            }
+        } else if editing && key == "tab" && !m.control && !m.platform && !m.alt {
+            Some(if m.shift { "outdent" } else { "indent" })
+        } else {
+            None
+        };
+        if let Some(action) = action {
+            self.outline_action(action, window, cx);
+        } else if m.secondary(cx)
+            && key == "z"
+            && (editing || note_editing || self.focus_handle.is_focused(window))
+        {
+            self.outline_history(m.shift, window, cx);
+        } else if editing
+            && key == "backspace"
+            && !m.secondary(cx)
+            && self
+                .outliner
+                .input
+                .as_ref()
+                .is_some_and(|i| i.read(cx).cursor() == 0 && i.read(cx).selected_range().is_empty())
+        {
+            self.outline_merge_previous(window, cx);
+        } else if editing && !m.secondary(cx) && matches!(key, "up" | "down") {
+            if let Some(o) = &self.state.doc().outline {
+                if let Some(i) = self.outliner.selected.as_deref().and_then(|id| o.index(id)) {
+                    let row = self
+                        .outliner
+                        .visible
+                        .iter()
+                        .position(|v| *v == i)
+                        .unwrap_or(0);
+                    let row = if key == "up" {
+                        row.saturating_sub(1)
+                    } else {
+                        (row + 1).min(self.outliner.visible.len().saturating_sub(1))
+                    };
+                    if let Some(next) = self.outliner.visible.get(row) {
+                        let id = o.nodes[*next].id.clone();
+                        self.outline_select(id, window, cx);
+                        self.outliner
+                            .scroll
+                            .scroll_to_item(row, ScrollStrategy::Nearest);
+                    }
+                }
+            }
+        } else if key == "escape" {
+            self.outliner.editing = false;
+            self.outliner.details_open = false;
+            self.outliner.multiple.clear();
+            self.close_outline_search(window, cx);
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+        window.prevent_default();
+        cx.notify();
     }
 }
 
@@ -1221,7 +1628,11 @@ fn outline_text(text: &str, done: Option<bool>, theme: &crate::theme::ThemeColor
         }
     }
     if display.is_empty() {
-        display.push_str("空节点");
+        display.push_str(if text.is_empty() {
+            "输入内容…"
+        } else {
+            text
+        });
     }
     StyledText::new(display).with_highlights(highlights)
 }
