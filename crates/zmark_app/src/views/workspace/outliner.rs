@@ -2,9 +2,9 @@
 use super::*;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{
-    Sizable,
     button::{Button, ButtonVariants},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
+    Sizable,
 };
 use zmark_core::outliner::{Node, Outline};
 
@@ -832,8 +832,7 @@ impl WorkspaceView {
             }
             self.outline_sessions
                 .retain(|key, _| self.state.open_docs.iter().any(|d| &d.key == key));
-            let input =
-                cx.new(|cx| InputState::new(window, cx).placeholder(strings.ui_write_down_an_idea));
+            let input = cx.new(|cx| InputState::new(window, cx));
             cx.subscribe_in(
                 &input,
                 window,
@@ -1182,9 +1181,15 @@ impl WorkspaceView {
             {
                 let n = &model.nodes[model.source(i)];
                 details = details.child(
-                    Textarea::new(self.outliner.note.as_ref().unwrap())
-                        .h(px(80.))
-                        .appearance(false),
+                    self.with_markdown_caret(
+                        self.outliner.note.as_ref().unwrap(),
+                        Textarea::new(self.outliner.note.as_ref().unwrap())
+                            .h(px(80.))
+                            .appearance(false)
+                            .text_size(px(font_size))
+                            .line_height(px(font_size * line_height)),
+                        model.nodes.len() + i,
+                    ),
                 );
                 let mut links = div().flex().flex_wrap().gap_2();
                 let mut targets = model
@@ -1236,6 +1241,8 @@ impl WorkspaceView {
             .pb_4()
             .bg(self.canvas_background())
             .text_color(theme.text_primary)
+            .text_size(px(font_size))
+            .line_height(px(font_size * line_height))
             .font_family(crate::platform::ui_font())
             .capture_key_down(cx.listener(Self::outline_key_down))
             .child(content)
@@ -1446,20 +1453,31 @@ impl WorkspaceView {
                 .w_full()
                 .flex_1()
                 .min_w_0()
-                .child(Styled::h(
-                    gpui_component::input::Input::new(self.outliner.input.as_ref().unwrap())
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false)
-                        .w_full()
-                        .min_w_0()
-                        .px_0()
-                        .py_0()
-                        .text_size(px(font_size))
-                        .line_height(px(row_height - 8.))
-                        .font_family(crate::platform::ui_font()),
-                    px(row_height - 4.),
-                ))
+                .child(
+                    self.with_markdown_caret(
+                        self.outliner.input.as_ref().unwrap(),
+                        Styled::h(
+                            gpui_component::input::Input::new(
+                                self.outliner.input.as_ref().unwrap(),
+                            )
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .w_full()
+                            .min_w_0()
+                            .px_0()
+                            .py_0()
+                            .text_size(px(font_size))
+                            .line_height(px(font_size
+                                * zmark_core::config::Preferences::sanitize_line_height(
+                                    self.state.preferences.line_height,
+                                )))
+                            .font_family(crate::platform::ui_font()),
+                            px(row_height - 4.),
+                        ),
+                        i,
+                    ),
+                )
                 .into_any_element()
         } else {
             div()
@@ -1499,12 +1517,7 @@ impl WorkspaceView {
                         this.outline_select(edit_id.clone(), window, cx);
                     }
                 }))
-                .child(outline_text(
-                    &value.text,
-                    None,
-                    &theme,
-                    strings.ui_enter_content,
-                ))
+                .child(outline_text(&value.text, None, &theme))
                 .into_any_element()
         });
         if !value.note.is_empty() || !model.backlinks(&n.id).is_empty() || value.text.contains("[[")
@@ -1738,12 +1751,7 @@ pub(super) fn trash_file_pair(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn outline_text(
-    text: &str,
-    done: Option<bool>,
-    theme: &crate::theme::ThemeColors,
-    placeholder: &str,
-) -> StyledText {
+fn outline_text(text: &str, done: Option<bool>, theme: &crate::theme::ThemeColors) -> StyledText {
     let mut source = text.to_owned();
     // Wiki-link labels remain readable in the canvas; editing exposes their identity.
     while let Some(start) = source.find("[[") {
@@ -1784,7 +1792,7 @@ fn outline_text(
         }
     }
     if display.is_empty() {
-        display.push_str(if text.is_empty() { placeholder } else { text });
+        display.push_str(text);
     }
     StyledText::new(display).with_highlights(highlights)
 }
