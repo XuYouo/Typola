@@ -1,6 +1,56 @@
 use zmark_app::editor_engine::EditorEngine;
 
 #[test]
+fn mixed_local_and_structural_history_restores_text_selection_and_counts() {
+    let mut editor = EditorEngine::new("first\n中🙂\nlast");
+    let state = |editor: &EditorEngine| (editor.to_text(), editor.cursor(), editor.selection_ranges());
+    editor.set_cursor(1, 1);
+    let mut before = vec![state(&editor)];
+    let mut after = Vec::new();
+    editor.insert_text("字");
+    after.push(state(&editor));
+    before.push(state(&editor));
+    editor.insert_newline();
+    after.push(state(&editor));
+    before.push(state(&editor));
+    editor.insert_text("续");
+    after.push(state(&editor));
+    let start = editor.offset_for_position((1, 1));
+    let end = editor.offset_for_position((2, 1));
+    editor.set_selection_offsets(start, end, true);
+    before.push(state(&editor));
+    editor.insert_text("合");
+    after.push(state(&editor));
+
+    for expected in before.iter().rev() {
+        assert!(editor.undo());
+        assert_eq!(&state(&editor), expected);
+        assert_eq!(editor.char_count, editor.to_text().chars().count());
+    }
+    assert!(!editor.can_undo());
+    // Redo restores the state immediately before each undo, including any
+    // cursor/selection movement made after the original edit.
+    after[2] = before[3].clone();
+    for expected in after {
+        assert!(editor.redo());
+        assert_eq!(state(&editor), expected);
+        assert_eq!(editor.char_count, editor.to_text().chars().count());
+    }
+    assert!(!editor.can_redo());
+}
+
+#[test]
+fn typing_in_a_large_document_keeps_a_full_hundred_step_history() {
+    let line = format!("{}\n", "unchanged content ".repeat(60));
+    let original = format!("{}tail", line.repeat(2000));
+    let mut editor = EditorEngine::new(&original);
+    for _ in 0..100 { editor.insert_text("字"); }
+    for _ in 0..100 { assert!(editor.undo()); }
+    assert_eq!(editor.to_text(), original);
+    assert!(!editor.can_undo());
+}
+
+#[test]
 fn single_line_replacements_reuse_other_lines_and_preserve_unicode_history() {
     let original = "first untouched\na中🙂z\r\nlast untouched";
     let mut editor = EditorEngine::new(original);

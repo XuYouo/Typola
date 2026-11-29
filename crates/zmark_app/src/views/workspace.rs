@@ -738,6 +738,34 @@ impl WorkspaceView {
         let debounce = parse_debounce(self.state.doc().buffer.len());
         self.parse_task = None;
         self.parse_paused = debounce.is_none();
+        if self.is_live_markdown() {
+            if let Some(delay) = debounce {
+                let document = self.state.active.clone();
+                let revision = self.state.editor.revision;
+                self.parse_task = Some(cx.spawn(async move |this, app| {
+                    app.background_executor().timer(delay).await;
+                    let snapshot = this.read_with(app, |this, _| {
+                        (this.state.active == document && this.state.editor.revision == revision)
+                            .then(|| this.state.editor.lines.clone())
+                    }).ok().flatten();
+                    let Some(lines) = snapshot else { return; };
+                    let (text, parsed) = app.background_executor().spawn(async move {
+                        let text = lines.join("\n");
+                        drop(lines);
+                        let parsed = zmark_core::ast::parse_markdown(&text);
+                        (text, parsed)
+                    }).await;
+                    let _ = this.update(app, |this, cx| {
+                        if this.state.active != document || !this.state.accept_editor_parse(revision, text, parsed) { return; }
+                        this.prune_syntax_state();
+                        this.invalidate_preview_list();
+                        cx.notify();
+                    });
+                }));
+            }
+            cx.notify();
+            return;
+        }
         self.schedule_syntax_parse(cx);
         if let Some(delay) = debounce {
             self.parse_task = Some(cx.spawn(async move |this, app| {
@@ -4075,6 +4103,7 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hide_live_caret();
         self.refresh_find();
         self.state.view_mode = ViewMode::Source;
         if self.lightbox.is_open || self.lightbox_sharp.is_some() {
@@ -4310,7 +4339,7 @@ impl Render for WorkspaceView {
             }
         }
 
-        if !self.syntax_defer_armed {
+        if !self.is_live_markdown() && !self.syntax_defer_armed {
             self.syntax_defer_armed = true;
             let view_defer = cx.entity().clone();
             cx.defer(move |cx| {

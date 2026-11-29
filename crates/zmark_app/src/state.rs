@@ -817,6 +817,13 @@ impl AppState {
         self.doc_mut().reparse()
     }
 
+    pub fn accept_editor_parse(&mut self, revision: usize, text: String, parsed: zmark_core::ast::ParsedDocument) -> bool {
+        if self.active.is_none() || self.editor.revision != revision { return false; }
+        self.doc_mut().set_parsed_buffer(text, parsed);
+        self.editor_dirty = false;
+        true
+    }
+
     pub fn parse_is_stale(&self) -> bool {
         self.doc().is_parse_stale()
     }

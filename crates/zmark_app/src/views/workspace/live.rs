@@ -37,6 +37,8 @@ struct Layout {
 
 struct Chunk {
     range: Range<usize>,
+    raw: Arc<[String]>,
+    hash: u64,
     lines: Vec<Arc<LiveLine>>,
 }
 
@@ -50,20 +52,90 @@ struct Caret {
     identity: Option<(usize, usize, usize)>,
 }
 
+#[derive(Clone, Default)]
+struct CaretPresentation {
+    target: Option<Bounds<Pixels>>,
+    viewport: Option<Bounds<Pixels>>,
+    identity: (usize, usize, usize),
+    reduced: bool,
+    color: Hsla,
+}
+
+struct LiveCaretView {
+    presentation: Arc<Mutex<CaretPresentation>>,
+    animation: Arc<Mutex<Caret>>,
+}
+
+impl Render for LiveCaretView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let presentation = self.presentation.clone();
+        let animation = self.animation.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let state = presentation.lock().unwrap().clone();
+                if let (Some(target), Some(viewport)) = (state.target, state.viewport) {
+                    if window.is_window_active() {
+                        window.with_content_mask(
+                            Some(ContentMask { bounds: viewport }),
+                            |window| {
+                                paint_caret(
+                                    &mut animation.lock().unwrap(),
+                                    target,
+                                    state.identity,
+                                    state.reduced,
+                                    state.color,
+                                    window,
+                                );
+                            },
+                        );
+                        return;
+                    }
+                }
+                *animation.lock().unwrap() = Caret::default();
+            },
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+}
+
+struct LiveWorkspaceRoot {
+    workspace: Entity<WorkspaceView>,
+    caret: Entity<LiveCaretView>,
+}
+
+impl Render for LiveWorkspaceRoot {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .relative()
+            .child(
+                self.workspace
+                    .clone()
+                    .cached(StyleRefinement::default().size_full()),
+            )
+            .child(self.caret.clone())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LiveEditor {
     pub scroll: ScrollHandle,
-    source: Option<Arc<Vec<String>>>,
+    source: Option<std::sync::Weak<Vec<String>>>,
     document: Option<DocKey>,
     revision: usize,
-    chunks: HashMap<u64, Chunk>,
+    chunks: Vec<Chunk>,
     lines: Vec<Arc<LiveLine>>,
     layouts: HashMap<usize, Arc<Layout>>,
     tops: Vec<f32>,
     offsets: Vec<usize>,
     heights: Vec<f32>,
+    tops_dirty: bool,
     layout_key: String,
     caret: Arc<Mutex<Caret>>,
+    presentation: Arc<Mutex<CaretPresentation>>,
     last_cursor: Option<(usize, usize, usize)>,
     scroll_positions: HashMap<DocKey, Point<Pixels>>,
     pub reveal: bool,
@@ -85,6 +157,7 @@ impl LiveEditor {
         source: Arc<Vec<String>>,
         document: Option<DocKey>,
         revision: usize,
+        edited_line: Option<usize>,
         width: f32,
         font: f32,
         lh: f32,
@@ -116,67 +189,81 @@ impl LiveEditor {
             || self
                 .source
                 .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, &source));
+                .is_none_or(|old| !std::sync::Weak::ptr_eq(old, &Arc::downgrade(&source)));
         if !changed && self.layout_key == key {
             return;
         }
+        if changed && self.source.is_some() && self.layout_key == key {
+            if let Some(line) = edited_line.filter(|_| self.lines.len() == source.len()) {
+                let chunk_index = self.chunks.partition_point(|c| c.range.end <= line);
+                if let Some(chunk) = self.chunks.get(chunk_index) {
+                    let relative = line - chunk.range.start;
+                    // A blank line or fence can merge/split following chunks. Such
+                    // structural edits use the general path with full context.
+                    let boundary =
+                        |s: &str| s.trim().is_empty() || s.trim_start().starts_with(['`', '~']);
+                    if relative < chunk.raw.len()
+                        && !boundary(&chunk.raw[relative])
+                        && !boundary(&source[line])
+                    {
+                        let range = chunk.range.clone();
+                        let projected = project_chunk(&source[range.clone()], Some(&chunk.lines));
+                        for (index, projected) in range.clone().zip(projected.iter()) {
+                            if !Arc::ptr_eq(&self.lines[index], projected) {
+                                self.layouts.remove(&line_id(&self.lines[index]));
+                                self.lines[index] = projected.clone();
+                                self.heights[index] = estimated_height(projected, width, font, lh);
+                            }
+                        }
+                        self.chunks[chunk_index] = Chunk {
+                            hash: hash_lines(&source[range.clone()]),
+                            raw: Arc::from(&source[range.clone()]),
+                            range: range.clone(),
+                            lines: projected,
+                        };
+                        self.source = Some(Arc::downgrade(&source));
+                        self.revision = revision;
+                        self.rebuild_offsets(range.start);
+                        self.tops_dirty = true;
+                        self.rebuild_tops();
+                        return;
+                    }
+                }
+            }
+        }
         if changed {
             let old = std::mem::take(&mut self.chunks);
+            let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+            for (index, chunk) in old.iter().enumerate() {
+                by_hash.entry(chunk.hash).or_default().push(index);
+            }
             self.lines.clear();
             for range in zmark_core::live::chunk_ranges(&source) {
                 let hash = hash_lines(&source[range.clone()]);
-                let projected = match old.get(&hash).filter(|c| {
-                    self.source
-                        .as_ref()
-                        .is_some_and(|s| s[c.range.clone()] == source[range.clone()])
-                }) {
-                    Some(chunk) => chunk.lines.clone(),
-                    None => {
-                        let mut projected =
-                            zmark_core::live::project(&source[range.clone()].join("\n"));
-                        // The existing bounded highlighter is only called for a
-                        // changed code chunk, never during caret animation.
-                        if projected.first().is_some_and(|l| l.kind == LineKind::Fence) {
-                            let tokens =
-                                super::block_edit::code_block_tokens(&source[range.clone()]);
-                            for (line, tokens) in projected.iter_mut().zip(tokens) {
-                                let mut col = 0;
-                                let line = Arc::make_mut(line);
-                                for token in tokens {
-                                    use crate::views::editor::MarkdownTokenKind as K;
-                                    use zmark_core::syntax::SyntaxRole as R;
-                                    let role = match token.kind {
-                                        K::Keyword => R::Keyword,
-                                        K::Function => R::Function,
-                                        K::Attribute => R::Attribute,
-                                        K::StringLiteral => R::String,
-                                        K::Number => R::Number,
-                                        K::Comment => R::Comment,
-                                        _ => R::Plain,
-                                    };
-                                    let end = col + token.text.chars().count();
-                                    for glyph in &mut line.glyphs {
-                                        if glyph.source.start >= col && glyph.source.start < end {
-                                            glyph.style.syntax = Some(role);
-                                        }
-                                    }
-                                    col = end;
-                                }
-                            }
-                        }
-                        projected
-                    }
+                let cached = by_hash.get(&hash).and_then(|indices| {
+                    indices
+                        .iter()
+                        .map(|i| &old[*i])
+                        .find(|c| c.raw.as_ref() == &source[range.clone()])
+                });
+                let (projected, raw) = match cached {
+                    Some(chunk) => (chunk.lines.clone(), chunk.raw.clone()),
+                    None => (
+                        project_chunk(&source[range.clone()], None),
+                        Arc::from(&source[range.clone()]),
+                    ),
                 };
                 self.lines.extend(projected.iter().cloned());
-                self.chunks.insert(
+                self.chunks.push(Chunk {
+                    range,
+                    raw,
                     hash,
-                    Chunk {
-                        range,
-                        lines: projected,
-                    },
-                );
+                    lines: projected,
+                });
             }
-            self.source = Some(source);
+            // Weak identity detects composition changes without keeping the
+            // editor's Vec shared and forcing a full text clone on each keystroke.
+            self.source = Some(Arc::downgrade(&source));
             self.revision = revision;
         }
         if self.layout_key != key {
@@ -188,39 +275,35 @@ impl LiveEditor {
         self.heights = self
             .lines
             .iter()
-            .map(|l| {
-                self.layouts.get(&line_id(l)).map_or_else(
-                    || {
-                        let scale = heading_scale(l.kind);
-                        let wrap = ((l.glyphs.len() as f32 * font * 0.55) / width.max(80.))
-                            .ceil()
-                            .max(1.);
-                        font * scale * lh * wrap
-                            + line_padding(l.kind)
-                            + (l.images.len()
-                                + usize::from(l.diagram.is_some())
-                                + usize::from(l.kind == LineKind::Toc))
-                                as f32
-                                * 240.
-                    },
+            .map(|line| {
+                self.layouts.get(&line_id(line)).map_or_else(
+                    || estimated_height(line, width, font, lh),
                     |layout| layout.height,
                 )
             })
             .collect();
-        let mut offset = 0;
-        self.offsets = self
-            .lines
-            .iter()
-            .map(|line| {
-                let start = offset;
-                offset += line.len + 1;
-                start
-            })
-            .collect();
+        self.rebuild_offsets(0);
+        self.tops_dirty = true;
         self.rebuild_tops();
     }
 
+    fn rebuild_offsets(&mut self, start: usize) {
+        self.offsets.resize(self.lines.len(), 0);
+        let mut offset = if start == 0 {
+            0
+        } else {
+            self.offsets[start - 1] + self.lines[start - 1].len + 1
+        };
+        for index in start..self.lines.len() {
+            self.offsets[index] = offset;
+            offset += self.lines[index].len + 1;
+        }
+    }
+
     fn rebuild_tops(&mut self) {
+        if !self.tops_dirty {
+            return;
+        }
         self.tops.clear();
         let mut y = PAGE_TOP;
         for h in &self.heights {
@@ -228,6 +311,7 @@ impl LiveEditor {
             y += h;
         }
         self.tops.push(y);
+        self.tops_dirty = false;
     }
 
     fn ensure_layout(
@@ -242,13 +326,70 @@ impl LiveEditor {
         let line = &self.lines[index];
         let id = line_id(line);
         if let Some(layout) = self.layouts.get(&id) {
+            self.tops_dirty |= self.heights[index] != layout.height;
+            self.heights[index] = layout.height;
             return layout.clone();
         }
         let layout = Arc::new(layout_line(line, width, font, lh, theme, window));
+        self.tops_dirty |= self.heights[index] != layout.height;
         self.heights[index] = layout.height;
         self.layouts.insert(id, layout.clone());
         layout
     }
+}
+
+fn estimated_height(line: &LiveLine, width: f32, font: f32, lh: f32) -> f32 {
+    let wrap = ((line.glyphs.len() as f32 * font * 0.55) / width.max(80.))
+        .ceil()
+        .max(1.);
+    font * heading_scale(line.kind) * lh * wrap
+        + line_padding(line.kind)
+        + (line.images.len()
+            + usize::from(line.diagram.is_some())
+            + usize::from(line.kind == LineKind::Toc)) as f32
+            * 240.
+}
+
+fn project_chunk(source: &[String], old: Option<&[Arc<LiveLine>]>) -> Vec<Arc<LiveLine>> {
+    let mut projected = zmark_core::live::project(&source.join("\n"));
+    if projected.first().is_some_and(|l| l.kind == LineKind::Fence) {
+        for (line, tokens) in projected
+            .iter_mut()
+            .zip(super::block_edit::code_block_tokens(source))
+        {
+            let mut col = 0;
+            let line = Arc::make_mut(line);
+            let mut glyphs = line.glyphs.iter_mut().peekable();
+            for token in tokens {
+                use crate::views::editor::MarkdownTokenKind as K;
+                use zmark_core::syntax::SyntaxRole as R;
+                let role = match token.kind {
+                    K::Keyword => R::Keyword,
+                    K::Function => R::Function,
+                    K::Attribute => R::Attribute,
+                    K::StringLiteral => R::String,
+                    K::Number => R::Number,
+                    K::Comment => R::Comment,
+                    _ => R::Plain,
+                };
+                let end = col + token.text.chars().count();
+                while glyphs.peek().is_some_and(|g| g.source.start < end) {
+                    if let Some(glyph) = glyphs.next() {
+                        glyph.style.syntax = Some(role);
+                    }
+                }
+                col = end;
+            }
+        }
+    }
+    if let Some(old) = old {
+        for (line, previous) in projected.iter_mut().zip(old) {
+            if line.as_ref() == previous.as_ref() {
+                *line = previous.clone();
+            }
+        }
+    }
+    projected
 }
 
 fn heading_scale(kind: LineKind) -> f32 {
@@ -534,6 +675,21 @@ fn layout_line(
 }
 
 impl WorkspaceView {
+    /// Keep decorative caret frames outside the cached document/workspace subtree.
+    pub fn cached_with_caret(workspace: Entity<Self>, cx: &mut App) -> AnyView {
+        let presentation = workspace.read(cx).live_editor.presentation.clone();
+        let animation = workspace.read(cx).live_editor.caret.clone();
+        let caret = cx.new(|_| LiveCaretView {
+            presentation,
+            animation,
+        });
+        cx.new(|_| LiveWorkspaceRoot { workspace, caret }).into()
+    }
+
+    pub(super) fn hide_live_caret(&mut self) {
+        self.live_editor.presentation.lock().unwrap().target = None;
+    }
+
     pub(super) fn is_live_markdown(&self) -> bool {
         self.state
             .doc()
@@ -892,6 +1048,13 @@ impl WorkspaceView {
             display,
             self.state.active.clone(),
             self.state.editor.revision,
+            if self.source_composition.is_none() {
+                self.state
+                    .editor
+                    .single_line_edit_since(self.live_editor.revision)
+            } else {
+                None
+            },
             width,
             font_size,
             line_height,
@@ -1376,7 +1539,7 @@ impl WorkspaceView {
         }
         self.live_editor.rebuild_tops();
         let total = self.live_editor.tops.last().copied().unwrap_or(PAGE_TOP) + PAGE_BOTTOM;
-        let caret = self.live_editor.caret.clone();
+        let presentation = self.live_editor.presentation.clone();
         let input_view = view.clone();
         let reduce_motion = self.state.preferences.reduce_motion;
         let observed_scroll = scroll.offset();
@@ -1439,6 +1602,12 @@ impl WorkspaceView {
                                 cx,
                             );
                         }
+                        let mut visual = presentation.lock().unwrap();
+                        visual.target = None;
+                        visual.viewport = Some(bounds);
+                        visual.identity = identity;
+                        visual.reduced = reduce_motion;
+                        visual.color = theme.text_primary;
                         if accepts
                             && window.is_window_active()
                             && selection.iter().all(Range::is_empty)
@@ -1478,18 +1647,10 @@ impl WorkspaceView {
                             if let Some(target) = target.filter(|t| {
                                 t.top() >= bounds.top() && t.bottom() <= bounds.bottom()
                             }) {
-                                paint_caret(
-                                    &mut caret.lock().unwrap(),
-                                    target,
-                                    identity,
-                                    reduce_motion,
-                                    theme.text_primary,
-                                    window,
-                                );
+                                visual.target = Some(target);
                             }
-                        } else {
-                            *caret.lock().unwrap() = Caret::default();
                         }
+                        drop(visual);
                         input_view.update(cx, |this, cx| this.source_after_paint(window, cx));
                     },
                 )

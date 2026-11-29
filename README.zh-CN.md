@@ -176,4 +176,4 @@ ZMark 采用 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE) 双许可，使
 
 - [LINUX DO](https://linux.do/)：真诚、友善、团结、专业的技术社区
 
-实时编辑架构与参考源码版本见 [ADR 0042](docs/adr/0042-live-markdown-editor.md)。
+实时编辑架构与参考源码版本见 [ADR 0042](docs/adr/0042-live-markdown-editor.md)；增量编辑、后台解析与独立光标绘制见 [ADR 0043](docs/adr/0043-live-rendering-performance.md)。

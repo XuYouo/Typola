@@ -200,6 +200,14 @@ impl Document {
         true
     }
 
+    /// Installs a matching buffer/AST pair computed by a background worker.
+    /// The caller must reject results from an obsolete editor revision first.
+    pub fn set_parsed_buffer(&mut self, text: String, parsed: ParsedDocument) {
+        self.set_buffer(text);
+        self.parsed = Arc::new(parsed);
+        self.parse_stale = false;
+    }
+
     /// Refreshes the AST if the buffer changed since the last parse.
     pub fn reparse(&mut self) -> bool {
         if !self.parse_stale {

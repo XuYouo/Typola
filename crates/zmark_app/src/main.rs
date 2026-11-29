@@ -134,7 +134,8 @@ fn main() {
                 zmark_app::frame_probe::run(scenario, view.clone(), window, cx);
             }
 
-            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+            let hosted = WorkspaceView::cached_with_caret(view, cx);
+            cx.new(|cx| gpui_component::Root::new(hosted, window, cx))
         })
         .unwrap();
     });
