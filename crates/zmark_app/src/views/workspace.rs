@@ -5175,6 +5175,7 @@ impl Render for WorkspaceView {
                                     };
                                     crate::views::drawer::render_drawer_with_search(
                                         is_fullscreen,
+                                        drawer_w,
                                         self.state.drawer_tab,
                                         &self.state.workspace_roots,
                                         &loose_docs,
@@ -6094,14 +6095,14 @@ pub fn resolve_lightbox_svg_path(
 ///   - When the drawer is collapsed (`drawer_open == false`), the canvas header touches the left edge
 ///     and must clear traffic lights: 76px in normal window mode, 12px in fullscreen mode.
 ///   - When the drawer is open (`drawer_open == true`), the drawer header occupies the left edge,
-///     so the canvas header needs only standard 8px padding.
+///     so 4px header padding plus the title's 8px inset gives a 12px margin.
 /// - On non-macOS platforms:
-///   - Always 8px regardless of fullscreen or drawer state.
+///   - Use the same 4px beside the drawer, or 8px at the window edge.
 pub fn adaptive_header_padding(is_macos: bool, is_fullscreen: bool, drawer_open: bool) -> f32 {
-    if !is_macos {
-        8.0
-    } else if drawer_open {
+    if drawer_open {
         CANVAS_TITLE_LEFT_MARGIN - 8.0
+    } else if !is_macos {
+        8.0
     } else if is_fullscreen {
         12.0
     } else {
@@ -6109,34 +6110,21 @@ pub fn adaptive_header_padding(is_macos: bool, is_fullscreen: bool, drawer_open:
     }
 }
 
-/// Computes the exact title left padding according to Phase H specification:
-/// - Collapsed drawer: maintains traffic light clearance (76px normal on macOS)
-/// - Source / Split mode: aligns title with the measured editor text start
-/// - Preview mode: aligns title with centered reading column
+/// Keep the document title next to the divider independently of the reading
+/// column, editor gutter, window size and sidebar ratio. Retain the geometry
+/// arguments for callers that also lay out the document itself.
 #[allow(clippy::too_many_arguments)]
 pub fn calculate_title_header_padding(
     is_macos: bool,
     is_fullscreen: bool,
     drawer_open: bool,
-    view_mode: ViewMode,
-    viewport_width: f32,
-    max_column_width: f32,
-    editor_text_start: f32,
-    drawer_width: f32,
+    _view_mode: ViewMode,
+    _viewport_width: f32,
+    _max_column_width: f32,
+    _editor_text_start: f32,
+    _drawer_width: f32,
 ) -> f32 {
-    if !drawer_open {
-        adaptive_header_padding(is_macos, is_fullscreen, false)
-    } else {
-        match view_mode {
-            ViewMode::Source | ViewMode::Split => editor_text_start - 8.0,
-            ViewMode::Preview => {
-                let available_w = (viewport_width - drawer_width).max(0.0);
-                let col_w = max_column_width;
-                let left_margin = ((available_w - col_w) * 0.5).max(32.0);
-                (left_margin - 8.0).max(8.0)
-            }
-        }
-    }
+    adaptive_header_padding(is_macos, is_fullscreen, drawer_open)
 }
 
 /// Horizontal padding of the preview pane (`px_8` on both sides).
@@ -6145,9 +6133,9 @@ const PREVIEW_COLUMN_GUTTER: f32 = 64.0;
 /// Column handles sit 2-8px outside the text edge.
 const COLUMN_HANDLE_OFFSET: f32 = 8.0;
 
-/// Canvas document title left margin (in pixels, ADR 0036).
-/// Consistently aligns with the 16px content margin across Source, Split, and Preview.
-pub const CANVAS_TITLE_LEFT_MARGIN: f32 = 16.0;
+/// Visual inset of title text from the divider, matching the roughly 12px
+/// top inset of the 18px title's ink within the 38px header.
+pub const CANVAS_TITLE_LEFT_MARGIN: f32 = 12.0;
 
 /// Default directory and file name for the HTML export save panel.
 ///
