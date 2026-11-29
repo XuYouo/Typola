@@ -2834,8 +2834,12 @@ impl WorkspaceView {
             if let Some(target) = target {
                 let old = target.as_path().cloned();
                 let directory = old.as_ref().is_some_and(|p| self.state.folder_expanded(p).is_some());
-                let new = old.as_ref().and_then(|p| p.parent()).map(|parent| {
-                    parent.join(if directory { name.clone() } else { zmark_core::file_ops::markdown_name(&name) })
+                let new = old.as_ref().map(|path| {
+                    if !directory && zmark_core::file_ops::is_markdown(path) {
+                        path.with_file_name(zmark_core::file_ops::markdown_name(&name))
+                    } else {
+                        path.with_file_name(&name)
+                    }
                 });
                 let original = self.state.open_documents().iter().find(|d| d.key == target)
                     .map(|d| d.doc.display_name_with_fallback("Untitled.md"))

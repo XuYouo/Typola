@@ -635,7 +635,7 @@ pub fn render_drawer_with_search(
                                     .when(search.pinned_paths.contains(&root.path), |el| el.child(pin_badge(&root.path, search, theme, strings)));
 
                                 root_header = root_header.child(left_part).child(right_part);
-                                roots_section = roots_section.child(path_context_menu(root_header, root.path.clone(), search, theme, strings));
+                                roots_section = roots_section.child(path_context_menu(root_header, root.path.clone(), None, search, theme, strings));
 
                                 if (is_expanded || value > 0.0) && !is_missing {
                                     let mut root_children_container = div().flex().flex_col().gap_0p5();
@@ -763,7 +763,6 @@ pub fn render_drawer_with_search(
                                     .unwrap_or(strings.untitled_file))
                                     .to_string();
                                 let is_outline = open_docs.iter().any(|doc| doc.key == target_key && doc.doc.outline.is_some());
-                                let tooltip_path = p.to_string_lossy().to_string();
                                 let on_select = on_select_doc.clone();
                                 let on_close = on_close_doc.clone();
                                 let sel_key = target_key.clone();
@@ -784,10 +783,6 @@ pub fn render_drawer_with_search(
                                     .justify_between()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::NORMAL)
-                                    .tooltip(move |_window, cx| {
-                                        let t = tooltip_path.clone();
-                                        cx.new(|_| DrawerTooltipView { text: t }).into()
-                                    })
                                     .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, window, cx| {
                                         if event.click_count == 2 { cx.stop_propagation(); }
                                         if let Some(handler) = &row_handler { handler(&sel_key, event, true, window, cx); }
@@ -853,7 +848,9 @@ pub fn render_drawer_with_search(
 
                                 let right_part = if search.on_trash_directory.is_some() { path_actions((*p).clone(), "drawer_loose_file_row", search, strings) } else { right_part };
                                 let right_part = if search.pinned_paths.contains(*p) { right_part.child(pin_badge(p, search, theme, strings)) } else { right_part };
-                                loose_section = loose_section.child(path_context_menu(item.child(left_part).child(right_part), (*p).clone(), search, theme, strings));
+                                loose_section = loose_section.child(path_context_menu(
+                                    item.child(left_part).child(right_part), (*p).clone(), Some(on_rename_file.clone()), search, theme, strings,
+                                ));
                             }
 
                             content = content.child(loose_section);
@@ -1096,7 +1093,7 @@ fn render_file_tree_nodes(
 
 
                     .child(left_part)
-                    .child(right_part), node.path.clone(), params, theme, strings)
+                    .child(right_part), node.path.clone(), None, params, theme, strings)
                     .into_any_element(),
             );
 
@@ -1130,7 +1127,6 @@ fn render_file_tree_nodes(
             let is_active = active_key == Some(&target_key);
 
             let file_name = file_label(&node.name).to_owned();
-            let tooltip_name = node.name.clone();
             let on_select = on_select_file.clone();
             let on_rename = on_rename_file.clone();
             let on_close = on_close_doc.clone();
@@ -1157,10 +1153,6 @@ fn render_file_tree_nodes(
                 .justify_between()
                 .text_size(px(13.))
                 .font_weight(FontWeight::NORMAL)
-                .tooltip(move |_window, cx| {
-                    let t = tooltip_name.clone();
-                    cx.new(|_| DrawerTooltipView { text: t }).into()
-                })
                 .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     if let Some(handler) = &row_handler {
                         handler(&row_key, event, true, window, cx);
@@ -1238,7 +1230,9 @@ fn render_file_tree_nodes(
                 .child(div().size(px(16.)).flex_shrink_0().mt(px(2.)).flex().items_center().justify_center()
                     .child(svg().path(note_icon(node.is_outline)).size(px(14.)).flex_shrink_0().text_color(theme.text_muted)))
                 .child(left_part);
-            out.push(path_context_menu(item.child(file_content).child(right_part), node.path.clone(), params, theme, strings).into_any_element());
+            out.push(path_context_menu(
+                item.child(file_content).child(right_part), node.path.clone(), Some(on_rename_file.clone()), params, theme, strings,
+            ).into_any_element());
         }
     }
 }
@@ -1446,14 +1440,15 @@ fn path_actions(path: PathBuf, group: &'static str, params: &DrawerSearchParams,
 }
 
 fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElement + 'static>(
-    element: E, path: PathBuf, params: &DrawerSearchParams, theme: &ThemeColors, strings: &'static I18nStrings,
+    element: E, path: PathBuf, rename_file: Option<Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>>,
+    params: &DrawerSearchParams, theme: &ThemeColors, strings: &'static I18nStrings,
 ) -> impl IntoElement {
     let pin = params.on_toggle_pin.clone();
     let is_pinned = params.pinned_paths.contains(&path);
     let remove = params.on_remove_path.clone();
     let trash = params.on_trash_directory.clone();
     let danger = theme.destructive_text();
-    let is_dir = path.is_dir();
+    let is_dir = rename_file.is_none() && path.is_dir();
     let new_file = params.on_new_file.clone().filter(|_| is_dir);
     let new_outline = params.on_new_outline.clone().filter(|_| is_dir);
     let new_folder = params.on_new_folder.clone().filter(|_| is_dir);
@@ -1475,6 +1470,12 @@ fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElemen
         }
         if new_file.is_some() || new_outline.is_some() || new_folder.is_some() {
             menu = menu.separator();
+        }
+        if let Some(callback) = &rename_file {
+            let callback = callback.clone();
+            let path = path.clone();
+            menu = menu.item(PopupMenuItem::new(strings.rename_file)
+                .on_click(move |_, window, cx| callback(&path, window, cx)));
         }
         if let Some(callback) = &pin {
             let callback = callback.clone(); let path = path.clone();
