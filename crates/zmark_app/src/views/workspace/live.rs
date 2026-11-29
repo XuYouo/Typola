@@ -1171,12 +1171,16 @@ impl WorkspaceView {
                     ImageState::Ready(image) => {
                         let image_copy = image.clone();
                         div()
-                            .w_full()
-                            .h_full()
+                            .relative()
+                            .w(px(width))
+                            .h(px(232.))
                             .child(
                                 img(image.image_source())
-                                    .w_full()
-                                    .h_full()
+                                    .absolute()
+                                    .inset_0()
+                                    // Percentage heights can resolve to the intrinsic SVG size.
+                                    .w(px(width))
+                                    .h(px(232.))
                                     .object_fit(ObjectFit::Contain),
                             )
                             .on_mouse_down(
