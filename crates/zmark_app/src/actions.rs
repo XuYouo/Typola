@@ -33,6 +33,8 @@ actions!(
         SourceNumberedList,
         SourceIndent,
         SourceOutdent,
+        OutlineIndent,
+        OutlineOutdent,
         NextDocument,
         PreviousDocument,
         Quit
@@ -84,6 +86,10 @@ pub fn sync_key_bindings(preferences: &Preferences, cx: &mut App) {
         KeyBinding::new("down", FindNext, Some("FileFind > Input")),
         KeyBinding::new("enter", FindNext, Some("FileFind > Input")),
         KeyBinding::new("shift-enter", FindPrevious, Some("FileFind > Input")),
+        // Match at the input depth so these precede Input's inline indentation
+        // and Root's focus traversal. Search/notes retain their normal Tab behavior.
+        KeyBinding::new("tab", OutlineIndent, Some("OutlineNode > Input")),
+        KeyBinding::new("shift-tab", OutlineOutdent, Some("OutlineNode > Input")),
     ]);
 
     let workspace_ctx = parse_ctx("Workspace && !InlineRename");
@@ -215,6 +221,8 @@ fn is_managed_zmark_action(action: &dyn Action) -> bool {
             | "zmark::UndoSidebarRemoval"
             | "zmark::SourceBold"
             | "zmark::SourceNumberedList"
+            | "zmark::OutlineIndent"
+            | "zmark::OutlineOutdent"
             | "zmark::NextDocument"
             | "zmark::PreviousDocument"
             | "zmark::ActivateDocument"

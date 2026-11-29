@@ -1368,6 +1368,13 @@ impl WorkspaceView {
         }
         row = row.child(if editing {
             div()
+                .key_context("OutlineNode")
+                .on_action(cx.listener(|this, _: &crate::actions::OutlineIndent, window, cx| {
+                    this.outline_indent_node(false, window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &crate::actions::OutlineOutdent, window, cx| {
+                    this.outline_indent_node(true, window, cx);
+                }))
                 .w_full()
                 .flex_1()
                 .min_w_0()
@@ -1462,6 +1469,45 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn outline_indent_node(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // Consume even a boundary no-op; Tab must never fall through to focus traversal.
+        cx.stop_propagation();
+        window.prevent_default();
+        let Some(input) = self.outliner.input.clone() else { return; };
+        if !self.outliner.editing || !input.read(cx).focus_handle(cx).is_focused(window) {
+            return;
+        }
+        if input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+            return;
+        }
+        let Some(mut outline) = self.state.doc().outline.clone() else { return; };
+        let Some(id) = self.outliner.input_node.clone() else { return; };
+        let Some(i) = outline.index(&id) else { return; };
+        outline.indent(i, outdent);
+        let selected = outline.index(&id).unwrap();
+        // Outdenting a child of the focused root can move it outside that subtree.
+        // Reveal the full outline so the edited node and its input stay mounted.
+        if self.outliner.query.is_empty()
+            && !outline.visible_indices(self.outliner.zoom.as_deref()).contains(&selected)
+        {
+            self.outliner.zoom = None;
+        }
+        let visible = if self.outliner.query.is_empty() {
+            outline.visible_indices(self.outliner.zoom.as_deref())
+        } else {
+            (0..outline.nodes.len()).filter(|&i| outline.matches(i, &self.outliner.query)).collect()
+        };
+        let row = visible.iter().position(|&i| i == selected);
+        self.outliner.selected = Some(id);
+        self.outline_commit(outline, false, cx);
+        // Only hierarchy changed: do not set_value/reset the native input and its selection.
+        input.update(cx, |input, cx| input.focus(window, cx));
+        if let Some(row) = row {
+            self.outliner.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
     fn outline_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1502,8 +1548,6 @@ impl WorkspaceView {
                 "down" => Some("down"),
                 _ => None,
             }
-        } else if editing && key == "tab" && !m.control && !m.platform && !m.alt {
-            Some(if m.shift { "outdent" } else { "indent" })
         } else {
             None
         };
