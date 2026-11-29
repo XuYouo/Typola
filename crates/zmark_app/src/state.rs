@@ -101,6 +101,8 @@ pub struct FileTreeNode {
     pub path: PathBuf,
     pub name: String,
     pub is_dir: bool,
+    /// Cached during scanning; rendering a row never reads its files.
+    pub is_outline: bool,
     pub is_expanded: bool,
     pub children: Vec<FileTreeNode>,
     pub mtime: Option<String>,
@@ -776,6 +778,10 @@ impl AppState {
             std::io::ErrorKind::NotFound, "Draft has no disk file",
         ))?;
         let text = fs::read_to_string(path)?;
+        if self.doc().outline.is_some() {
+            let doc = Document::from_file(path.clone())?;
+            *self.doc_mut() = doc;
+        }
         if text.contains('\0') {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Disk file is no longer text"));
         }
@@ -850,7 +856,7 @@ impl AppState {
             .filter_map(|od| match &od.key {
                 DocKey::Scratch(_) => None,
                 DocKey::Path(p) => {
-                    if self.find_root_index_for_path(p).is_none() {
+                    if !zmark_core::file_ops::is_outline_metadata(p) && self.find_root_index_for_path(p).is_none() {
                         Some(od.key.clone())
                     } else {
                         None
@@ -1501,11 +1507,27 @@ impl AppState {
         true
     }
 
+    /// Creates a distinct outline draft without replacing existing notes.
+    pub fn new_outline(&mut self, title: &str, outline: zmark_core::outliner::Outline) {
+        self.sync_from_editor(); self.park_editor_session();
+        let key = DocKey::Scratch(self.next_scratch_id); self.next_scratch_id += 1;
+        let mut doc = Document::new_named_scratch_with_text(title, String::new());
+        doc.set_outline(outline);
+        self.editor.reset_text(&doc.buffer);
+        self.open_docs.push(OpenDoc { key: key.clone(), doc, session: None });
+        self.active = Some(key); self.editor_dirty = false;
+    }
+
+    pub fn set_outline(&mut self, outline: zmark_core::outliner::Outline) {
+        self.doc_mut().set_outline(outline);
+        let text = self.doc().buffer.clone(); self.editor.reset_text(&text); self.editor_dirty = false;
+    }
+
     /// Focuses the existing draft slot, or creates a new draft if none exists.
     pub fn focus_or_create_draft(&mut self) {
         self.sync_from_editor();
 
-        if let Some(existing) = self.open_docs.iter().find(|d| d.key.is_scratch()) {
+        if let Some(existing) = self.open_docs.iter().find(|d| d.key.is_scratch() && d.doc.outline.is_none()) {
             let key = existing.key.clone();
             self.switch_document(&key);
             return;
@@ -1750,6 +1772,24 @@ impl AppState {
         Ok(candidate)
     }
 
+    /// Creates both notebook files before opening it through the usual file lifecycle.
+    pub fn create_outline_in_dir(&mut self, dir: &Path) -> std::io::Result<PathBuf> {
+        if !dir.is_dir() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Target directory does not exist"));
+        }
+        let mut candidate = dir.join("大纲笔记.md");
+        let mut counter = 1;
+        while candidate.exists() || zmark_core::outliner::sidecar_path(&candidate).exists() {
+            candidate = dir.join(format!("大纲笔记 {counter}.md"));
+            counter += 1;
+        }
+        let mut doc = Document::new_scratch();
+        doc.set_outline(zmark_core::outliner::Outline::new());
+        doc.save_to(candidate.clone())?;
+        self.open_file(candidate.clone())?;
+        Ok(candidate)
+    }
+
     /// Creates an empty `name`, `name 1`, ... folder inside `dir` and reveals it in the tree.
     pub fn create_folder_in_dir(&mut self, dir: &std::path::Path, name: &str) -> Result<std::path::PathBuf, std::io::Error> {
         if !dir.is_dir() {
@@ -1824,7 +1864,14 @@ impl AppState {
             }
         }
         self.sync_from_editor();
-        rename_noreplace(old, &new)?;
+        let sidecar = zmark_core::outliner::sidecar_path(old);
+        let new_sidecar = zmark_core::outliner::sidecar_path(&new);
+        let move_sidecar = !is_dir && sidecar.exists();
+        if move_sidecar { rename_noreplace(&sidecar, &new_sidecar)?; }
+        if let Err(error) = rename_noreplace(old, &new) {
+            if move_sidecar { rename_noreplace(&new_sidecar, &sidecar).map_err(|rollback| std::io::Error::other(format!("Rename failed: {error}; metadata rollback failed: {rollback}")))?; }
+            return Err(error);
+        }
         let mut warning = None;
         let preferences_path = map(&self.preferences_path);
         let hidden_paths: Vec<_> = self.preferences.sidebar_hidden_paths.iter().map(|p| map(p)).collect();
@@ -1841,6 +1888,7 @@ impl AppState {
                 if let Err(rollback) = rename_noreplace(&new, old) {
                     warning = Some(format!("已更名到 {}，但配置未保存且回滚失败：{error}；{rollback}", new.display()));
                 } else {
+                    if move_sidecar { rename_noreplace(&new_sidecar, &sidecar)?; }
                     return Err(std::io::Error::other(format!("配置保存失败，已回滚更名：{error}")));
                 }
             }
@@ -2371,6 +2419,7 @@ pub fn scan_dir_for_search(
                 path: p,
                 name,
                 is_dir: true,
+                is_outline: false,
                 is_expanded: is_matched,
                 children,
                 mtime: None,
@@ -2391,6 +2440,7 @@ pub fn scan_dir_for_search(
                 let raw_mtime = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
                 let mtime = format_mtime(raw_mtime, std::time::SystemTime::now());
                 nodes.push(FileTreeNode {
+                    is_outline: zmark_core::outliner::sidecar_path(&p).is_file(),
                     path: p,
                     name,
                     is_dir: false,
@@ -2647,6 +2697,7 @@ pub fn scan_root_layer(
                 path: p,
                 name,
                 is_dir: true,
+                is_outline: false,
                 is_expanded,
                 children,
                 mtime: None,
@@ -2662,6 +2713,7 @@ pub fn scan_root_layer(
                     .and_then(|m| m.modified().ok());
                 let mtime = format_mtime(raw_mtime, std::time::SystemTime::now());
                 nodes.push(FileTreeNode {
+                    is_outline: zmark_core::outliner::sidecar_path(&p).is_file(),
                     path: p,
                     name,
                     is_dir: false,
@@ -2697,6 +2749,7 @@ mod background_search_decoupling_tests {
                 path: PathBuf::from("/mock/root/huge_file.md"),
                 name: "huge_file.md".to_string(),
                 is_dir: false,
+                is_outline: false,
                 is_expanded: false,
                 children: Vec::new(),
                 mtime: None,
@@ -2743,6 +2796,7 @@ mod background_search_decoupling_tests {
             path: user_new_path.clone(),
             name: "user_concurrent.md".to_string(),
             is_dir: false,
+            is_outline: false,
             is_expanded: false,
             children: Vec::new(),
             mtime: None,
@@ -2785,6 +2839,7 @@ mod background_search_decoupling_tests {
             path: file_b.clone(),
             name: "file_b.md".to_string(),
             is_dir: false,
+            is_outline: false,
             is_expanded: false,
             children: Vec::new(),
             mtime: None,

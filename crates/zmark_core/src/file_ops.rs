@@ -1,9 +1,21 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Outline metadata belongs to its notebook, not to the sidebar file list.
+pub fn is_outline_metadata(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".zmark.json"))
+}
+
+/// Presentation only: keep the real filename for IO, search, rename and tooltips.
+pub fn file_label(name: &str) -> &str {
+    Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name)
+}
+
 /// File types supported by the sidebar and external file drops.
 pub fn is_supported_text(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    if is_outline_metadata(path) { return false; }
     if matches!(name.as_str(), "dockerfile" | "makefile" | "justfile" | ".gitignore" | ".gitattributes" | ".editorconfig" | ".env") {
         return true;
     }

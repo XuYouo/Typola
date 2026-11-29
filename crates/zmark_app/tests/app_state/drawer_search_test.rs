@@ -169,6 +169,7 @@ fn test_search_truncated_flag() {
             path: PathBuf::from("/mock/root/file.md"),
             name: "file.md".to_string(),
             is_dir: false,
+            is_outline: false,
             is_expanded: false,
             children: Vec::new(),
             mtime: None,

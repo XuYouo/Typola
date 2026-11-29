@@ -23,6 +23,7 @@ mod find;
 mod tabs;
 mod block_edit;
 mod live;
+mod outliner;
 pub use block_edit::{BlockEdit, BlockEditorSlot};
 pub use source::{SourceCommand, SourceComposition, SourceDrag, SourceRow};
 
@@ -218,6 +219,9 @@ pub struct WorkspaceView {
     pub editor_content_bounds: Option<Bounds<Pixels>>,
     pub source_rows: Arc<std::sync::Mutex<Vec<SourceRow>>>,
     live_editor: live::LiveEditor,
+    wallpaper: Option<Entity<crate::wallpaper::WallpaperView>>,
+    outliner: outliner::OutlinerView,
+    outline_sessions: HashMap<crate::state::DocKey, outliner::OutlinerView>,
     pub source_composition: Option<SourceComposition>,
     pub source_drag: Option<SourceDrag>,
     /// Press, released flag, and whether it landed in the block editor.
@@ -415,6 +419,9 @@ impl WorkspaceView {
             editor_content_bounds: None,
             source_rows: Arc::new(std::sync::Mutex::new(Vec::new())),
             live_editor: live::LiveEditor::default(),
+            wallpaper: None,
+            outliner: outliner::OutlinerView::default(),
+            outline_sessions: HashMap::new(),
             source_composition: None,
             source_drag: None,
             source_click_after_composition: None,
@@ -3167,7 +3174,7 @@ impl WorkspaceView {
             });
             let Ok(affected) = affected else { return; };
             let results = app.background_executor().spawn(async move {
-                targets.into_iter().map(|path| { let result = crate::platform::move_file_to_trash(&path); (path,result) }).collect::<Vec<_>>()
+                targets.into_iter().map(|path| { let result = outliner::trash_file_pair(&path); (path,result) }).collect::<Vec<_>>()
             }).await;
             let _ = this.update(app, |this,cx| {
                 this.sidebar_busy = false;
@@ -3578,6 +3585,34 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    pub(super) fn wallpaper_enabled(&self) -> bool {
+        let style = self.state.preferences.wallpaper.style(self.state.theme.is_dark);
+        style.path.is_some() && style.transparency < 100.0
+    }
+
+    pub(super) fn canvas_background(&self) -> Hsla {
+        if self.wallpaper_enabled() {
+            gpui::transparent_black()
+        } else {
+            self.state.theme.surface
+        }
+    }
+
+    fn sync_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wallpaper.is_none() && self.wallpaper_enabled() {
+            let wallpaper = cx.new(crate::wallpaper::WallpaperView::new);
+            cx.observe(&wallpaper, |_, _, cx| cx.notify()).detach();
+            self.wallpaper = Some(wallpaper);
+        }
+        if let Some(wallpaper) = &self.wallpaper {
+            let style = self.state.preferences.wallpaper.style(self.state.theme.is_dark).clone();
+            wallpaper.update(cx, |view, cx| {
+                view.configure(style, self.state.theme.surface, cx);
+                view.release_retired(window, cx);
+            });
+        }
+    }
+
     fn render_canvas_header(
         &self,
         window: &Window,
@@ -3658,7 +3693,7 @@ impl WorkspaceView {
             } else {
                 strings.draft_unsaved_hint.to_string()
             };
-            (title, tooltip)
+            (zmark_core::file_ops::file_label(&title).to_owned(), tooltip)
         } else {
             (
                 strings.no_document_open.to_string(),
@@ -3674,7 +3709,7 @@ impl WorkspaceView {
             .w_full()
             .pl(header_pl)
             .pr(header_pr)
-            .bg(theme.surface)
+            .bg(self.canvas_background())
             .flex()
             .items_center()
             .justify_between()
@@ -4381,9 +4416,13 @@ impl Render for WorkspaceView {
             }
         }
 
+        self.sync_wallpaper(window, cx);
         let block_editor = self.block_editor_slot(window, cx);
         let block_motions = self.sample_block_motions(window);
-        let live_editor = if self.state.active.is_some() && self.is_live_markdown() {
+        let live_editor = if self.state.doc().outline.is_some() {
+            self.hide_live_caret();
+            Some(self.render_outliner(window,cx))
+        } else if self.state.active.is_some() && self.is_live_markdown() {
             Some(self.render_live_editor(window, cx))
         } else { None };
         let is_dirty = self.state.is_dirty();
@@ -4397,6 +4436,9 @@ impl Render for WorkspaceView {
         let export_notice_closing = self.export_notice_closing;
         let export_notice_generation = self.export_notice_generation;
         let theme = &self.state.theme;
+        let wallpaper_enabled = self.wallpaper_enabled();
+        let mut canvas_theme = theme.clone();
+        canvas_theme.surface = self.canvas_background();
         let strings = self.state.strings;
         let export_view = cx.entity().downgrade();
         let view_mode = self.state.view_mode;
@@ -4608,24 +4650,6 @@ impl Render for WorkspaceView {
                   cx: &mut App| {
                 view_tree.update(cx, |this, cx| {
                     this.toggle_folder(root_idx, path, cx);
-                });
-            },
-        );
-
-        let view_new_file = cx.entity().clone();
-        let on_new_file_in_dir = Arc::new(
-            move |dir: &std::path::PathBuf, window: &mut Window, cx: &mut App| {
-                view_new_file.update(cx, |this, cx| {
-                    match this.state.create_file_in_dir(dir) {
-                        Ok(_) => {
-                            this.on_document_swapped(Some(window), cx);
-                        }
-                        Err(e) => {
-                            this.state
-                                .set_error(format!("Failed to create file: {}", e));
-                        }
-                    }
-                    cx.notify();
                 });
             },
         );
@@ -4994,6 +5018,10 @@ impl Render for WorkspaceView {
             .flex()
             .flex_row()
             .bg(theme.bg)
+            .relative()
+            .when(wallpaper_enabled, |el| {
+                el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
+            })
             .text_color(theme.text_primary)
             // 1. Left Drawer (Files & TOC) with Bidirectional 180ms Animation
             .when(show_drawer, |body| {
@@ -5009,7 +5037,7 @@ impl Render for WorkspaceView {
                                 .h_full()
                                 .border_r_1()
                                 .border_color(theme.border)
-                                .bg(theme.bg)
+                                .bg(if wallpaper_enabled { gpui::transparent_black() } else { theme.bg })
                                 .overflow_hidden()
                                 .child({
                                     let view_search = cx.entity().clone();
@@ -5069,6 +5097,12 @@ impl Render for WorkspaceView {
                                         });
                                     });
                                     let new_folder_view = cx.entity().clone();
+                                    let new_outline_view = cx.entity().clone();
+                                    let on_new_outline = Arc::new(move |dir: Option<&PathBuf>, window: &mut Window, cx: &mut App| {
+                                        new_outline_view.update(cx, |this, cx| {
+                                            this.create_outline(dir.map(|p| p.as_path()), window, cx);
+                                        });
+                                    });
                                     let on_new_folder = Arc::new(move |dir: &PathBuf, window: &mut Window, cx: &mut App| {
                                         new_folder_view.update(cx, |this, cx| {
                                             let name = this.state.strings.untitled_folder;
@@ -5090,6 +5124,7 @@ impl Render for WorkspaceView {
                                     });
                                     let os = cx.platform_info().os;
                                     let search_params = crate::views::drawer::DrawerSearchParams {
+                                        wallpaper: wallpaper_enabled,
                                         search_query: self.state.search_query.clone(),
                                         has_search_matches: self.state.has_search_matches(),
                                         search_in_progress: self.state.search_in_progress,
@@ -5104,6 +5139,7 @@ impl Render for WorkspaceView {
                                         pinned_paths: self.state.preferences.sidebar_pinned_paths.clone(),
                                         on_toggle_pin: Some(on_toggle_pin),
                                         on_new_file: Some(on_new_file),
+                                        on_new_outline: Some(on_new_outline),
                                         on_new_folder: Some(on_new_folder),
                                         reduce_motion,
                                         on_row: Some(on_row),
@@ -5157,7 +5193,6 @@ impl Render for WorkspaceView {
                                         on_select_heading_drawer,
                                         on_open_folder,
                                         on_toggle_drawer,
-                                        on_new_file_in_dir,
                                     )
                                 }),
                         )
@@ -5178,7 +5213,7 @@ impl Render for WorkspaceView {
                     .min_w(px(0.))
                     .min_h(px(0.))
                     .h_full()
-                    .bg(theme.surface)
+                    .bg(self.canvas_background())
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -5367,7 +5402,7 @@ impl Render for WorkspaceView {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _window, cx| {
-                                                        this.state.doc_mut().resolve_conflict_keep_local();
+                                                        if this.state.doc().outline.is_some() {this.outline_save_as(cx);} else {this.state.doc_mut().resolve_conflict_keep_local();}
                                                         cx.notify();
                                                     }),
                                                 )
@@ -5676,7 +5711,7 @@ impl Render for WorkspaceView {
                                                                 self.source_code_blocks.clone(),
                                                                 !self.state.doc().is_parse_stale() && self.source_composition.is_none(),
                                                                 self.source_display_cursor(),
-                                                                theme,
+                                                                &canvas_theme,
                                                                 strings,
                                                                 self.state.preferences.font_size,
                                                                 self.state.preferences.line_height,
@@ -5714,7 +5749,7 @@ impl Render for WorkspaceView {
                                                     )
                                                     .child(crate::views::preview::render_preview_pane_with_callbacks(
                                                         self.state.doc().parsed.clone(),
-                                                        theme,
+                                                        &canvas_theme,
                                                         strings,
                                                         self.state.preferences.max_column_width,
                                                         self.state.preferences.font_size,
@@ -5789,7 +5824,7 @@ impl Render for WorkspaceView {
                                                                     self.source_code_blocks.clone(),
                                                                     !self.state.doc().is_parse_stale() && self.source_composition.is_none(),
                                                                     self.source_display_cursor(),
-                                                                    theme,
+                                                                    &canvas_theme,
                                                                     strings,
                                                                     self.state.preferences.font_size,
                                                                     self.state.preferences.line_height,
@@ -5863,7 +5898,7 @@ impl Render for WorkspaceView {
                                                                 )
                                                                 .child(crate::views::preview::render_preview_pane_with_callbacks(
                                                                     self.state.doc().parsed.clone(),
-                                                                    theme,
+                                                                    &canvas_theme,
                                                                     strings,
                                                                     self.state.preferences.max_column_width,
                                                                     self.state.preferences.font_size,

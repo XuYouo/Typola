@@ -1553,7 +1553,7 @@ impl WorkspaceView {
             .flex_col()
             .relative()
             .overflow_hidden()
-            .bg(theme.surface)
+            .bg(self.canvas_background())
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

@@ -17,3 +17,4 @@ pub mod theme;
 pub mod updater;
 pub mod views;
 pub mod welcome;
+pub mod wallpaper;

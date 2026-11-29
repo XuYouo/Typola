@@ -435,6 +435,55 @@ fn default_line_height() -> f32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperStyle {
+    pub path: Option<PathBuf>,
+    /// 0 is fully visible; 100 hides the wallpaper.
+    pub transparency: f32,
+    pub blur: f32,
+}
+impl Default for WallpaperStyle {
+    fn default() -> Self {
+        Self { path: None, transparency: 75.0, blur: 12.0 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WallpaperEntry {
+    pub path: PathBuf,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperPreferences {
+    pub light: WallpaperStyle,
+    pub dark: WallpaperStyle,
+    pub history: Vec<WallpaperEntry>,
+}
+impl WallpaperPreferences {
+    pub fn style(&self, dark: bool) -> &WallpaperStyle {
+        if dark { &self.dark } else { &self.light }
+    }
+
+    pub fn style_mut(&mut self, dark: bool) -> &mut WallpaperStyle {
+        if dark { &mut self.dark } else { &mut self.light }
+    }
+
+    pub fn sanitize(&mut self) {
+        for style in [&mut self.light, &mut self.dark] {
+            style.transparency = if style.transparency.is_finite() {
+                style.transparency.clamp(0.0, 100.0)
+            } else { 75.0 };
+            style.blur = if style.blur.is_finite() {
+                style.blur.clamp(0.0, 40.0)
+            } else { 12.0 };
+        }
+        self.history.truncate(20);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
     /// Body and interface font family; `""` or `"system-ui"` keeps the platform default.
     pub font_family: String,
@@ -449,6 +498,8 @@ pub struct Preferences {
     #[serde(default = "default_drawer_width")]
     pub drawer_width: f32,
     pub theme: ThemeMode,
+    #[serde(default)]
+    pub wallpaper: WallpaperPreferences,
     pub palette: String,
     pub locale: SupportedLocale,
     pub tab_size: usize,
@@ -506,6 +557,7 @@ impl Default for Preferences {
             max_column_width: 760.0,
             drawer_width: DEFAULT_DRAWER_WIDTH,
             theme: ThemeMode::Auto,
+            wallpaper: WallpaperPreferences::default(),
             palette: "default".to_string(),
             locale: SupportedLocale::Auto,
             tab_size: 4,
@@ -604,6 +656,7 @@ impl Preferences {
     pub fn load_from_path(path: &Path) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path)?;
         let mut pref: Preferences = toml::from_str(&content)?;
+        pref.wallpaper.sanitize();
         pref.line_height = Self::sanitize_line_height(pref.line_height);
         pref.drawer_width = Self::sanitize_drawer_width(pref.drawer_width);
         pref.max_column_width = Self::sanitize_column_width(pref.max_column_width);
