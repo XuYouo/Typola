@@ -16,14 +16,14 @@ fn decode(path: &Path) -> Result<DynamicImage, String> {
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     if bytes.len() > 32 * 1024 * 1024 {
-        return Err("图片不能超过 32 MB".into());
+        return Err("wallpaper_size_error".into());
     }
     let format = image::guess_format(&bytes).map_err(|e| e.to_string())?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
     ) {
-        return Err("请选择 PNG、JPEG、WebP 或 GIF 图片".into());
+        return Err("wallpaper_format_error".into());
     }
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
@@ -33,7 +33,7 @@ fn decode(path: &Path) -> Result<DynamicImage, String> {
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     if u64::from(decoder.dimensions().0) * u64::from(decoder.dimensions().1) > 40_000_000 {
-        return Err("图片尺寸过大，请选择 4000 万像素以内的图片".into());
+        return Err("wallpaper_dimensions_error".into());
     }
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
@@ -160,7 +160,9 @@ impl WallpaperView {
                                     this.retired.push(old);
                                 }
                             }
-                            Err(error) => this.error = Some(format!("壁纸加载失败：{error}")),
+                            Err(error) => {
+                                this.error = Some(format!("wallpaper_load_error:{error}"))
+                            }
                         }
                         cx.notify();
                     });

@@ -2,9 +2,9 @@
 use super::*;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{
+    Sizable,
     button::{Button, ButtonVariants},
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
-    Sizable,
 };
 use zmark_core::outliner::{Node, Outline};
 
@@ -56,9 +56,13 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let strings = self.state.strings;
         if let Some(directory) = directory {
             if let Err(error) = self.state.create_outline_in_dir(directory) {
-                self.error_banner = Some(format!("新建大纲笔记失败：{error}"));
+                self.error_banner = Some(format!(
+                    "{}: {}",
+                    strings.ui_failed_to_create_new_outline_note, error
+                ));
                 cx.notify();
                 return;
             }
@@ -478,11 +482,12 @@ impl WorkspaceView {
         cx.notify();
     }
     fn outline_import(&mut self, cx: &mut Context<Self>) {
+        let strings = self.state.strings;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("导入 Markdown / OPML / 文本".into()),
+            prompt: Some(strings.ui_import_markdown_opml_text.into()),
         });
         cx.spawn(async move |this, app| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -524,6 +529,7 @@ impl WorkspaceView {
         .detach();
     }
     pub(super) fn outline_save_as(&mut self, cx: &mut Context<Self>) {
+        let strings = self.state.strings;
         let Some(key) = self.state.active.clone() else {
             return;
         };
@@ -541,7 +547,10 @@ impl WorkspaceView {
                 let _ = this.update(app, |this, cx| {
                     match this.state.save_doc_as(&key, path) {
                         Ok(()) => this.on_document_swapped(None, cx),
-                        Err(e) => this.error_banner = Some(format!("另存为失败：{e}")),
+                        Err(e) => {
+                            this.error_banner =
+                                Some(format!("{}: {}", strings.ui_save_as_failed, e))
+                        }
                     };
                     cx.notify();
                 });
@@ -551,6 +560,7 @@ impl WorkspaceView {
     }
 
     fn outline_export(&mut self, opml: bool, cx: &mut Context<Self>) {
+        let strings = self.state.strings;
         let Some(outline) = self.state.doc().outline.clone() else {
             return;
         };
@@ -588,7 +598,9 @@ impl WorkspaceView {
                             .zip(path.canonicalize().ok())
                             .is_some_and(|(a, b)| a == b)
                 }) {
-                    Err(std::io::Error::other("请选择导出副本路径"))
+                    Err(std::io::Error::other(
+                        strings.ui_please_select_the_export_copy_path,
+                    ))
                 } else {
                     use std::io::Write;
                     std::fs::OpenOptions::new()
@@ -611,7 +623,9 @@ impl WorkspaceView {
                                 path,
                             ))
                         }
-                        Err(e) => this.error_banner = Some(format!("导出失败：{e}")),
+                        Err(e) => {
+                            this.error_banner = Some(format!("{}: {}", strings.ui_export_failed, e))
+                        }
                     };
                     cx.notify();
                 });
@@ -726,41 +740,42 @@ impl WorkspaceView {
     fn outline_menu(
         view: WeakEntity<Self>,
         mut menu: PopupMenu,
+        strings: &'static zmark_core::i18n::I18nStrings,
         node: Option<String>,
     ) -> PopupMenu {
         let items: &[(&str, &str)] = if node.is_some() {
             &[
-                ("新建同级节点", "add"),
-                ("添加子节点", "child"),
-                ("展开 / 折叠", "fold"),
-                ("聚焦节点", "zoom"),
+                (strings.ui_create_a_new_peer_node, "add"),
+                (strings.ui_add_child_node, "child"),
+                (strings.ui_expand_collapse, "fold"),
+                (strings.ui_focus_node, "zoom"),
                 ("", ""),
-                ("编辑备注与链接", "note"),
-                ("任务状态", "task"),
-                ("收藏 / 取消收藏", "star"),
-                ("链接到节点…", "link"),
-                ("创建镜像…", "mirror"),
+                (strings.ui_edit_notes_and_links, "note"),
+                (strings.ui_task_status, "task"),
+                (strings.ui_favorites_unfavorites, "star"),
+                (strings.ui_link_to_node, "link"),
+                (strings.outline_create_mirror, "mirror"),
                 ("", ""),
-                ("缩进", "indent"),
-                ("反缩进", "outdent"),
-                ("上移", "up"),
-                ("下移", "down"),
-                ("删除节点", "delete"),
+                (strings.ui_indent, "indent"),
+                (strings.outline_outdent, "outdent"),
+                (strings.ui_move_up, "up"),
+                (strings.ui_move_down, "down"),
+                (strings.ui_delete_node, "delete"),
             ]
         } else {
             &[
-                ("新建节点", "add"),
-                ("今日日记", "journal"),
-                ("搜索节点…", "search"),
-                ("备注与链接", "note"),
+                (strings.ui_create_new_node, "add"),
+                (strings.ui_today_s_diary, "journal"),
+                (strings.ui_search_for_nodes, "search"),
+                (strings.ui_notes_and_links, "note"),
                 ("", ""),
-                ("撤销", "undo"),
-                ("重做", "redo"),
+                (strings.outline_undo, "undo"),
+                (strings.ui_redo, "redo"),
                 ("", ""),
-                ("导入 Markdown / OPML…", "import"),
-                ("导出 Markdown…", "export_md"),
-                ("导出 OPML…", "export_opml"),
-                ("另存为…", "save_as"),
+                (strings.ui_import_markdown_opml, "import"),
+                (strings.ui_export_markdown, "export_md"),
+                (strings.ui_export_opml, "export_opml"),
+                (strings.ui_save_as, "save_as"),
             ]
         };
         for &(label, action) in items {
@@ -784,6 +799,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let strings = self.state.strings;
         if self.outliner.document != self.state.active || self.outliner.input.is_none() {
             let old = std::mem::take(&mut self.outliner);
             if let Some(key) = old.document.clone() {
@@ -816,7 +832,8 @@ impl WorkspaceView {
             }
             self.outline_sessions
                 .retain(|key, _| self.state.open_docs.iter().any(|d| &d.key == key));
-            let input = cx.new(|cx| InputState::new(window, cx).placeholder("写下一个想法…"));
+            let input =
+                cx.new(|cx| InputState::new(window, cx).placeholder(strings.ui_write_down_an_idea));
             cx.subscribe_in(
                 &input,
                 window,
@@ -841,8 +858,9 @@ impl WorkspaceView {
                 },
             )
             .detach();
-            let note =
-                cx.new(|cx| TextareaState::new(window, cx).placeholder("为这个节点添加备注…"));
+            let note = cx.new(|cx| {
+                TextareaState::new(window, cx).placeholder(strings.ui_add_a_note_to_this_node)
+            });
             cx.subscribe_in(&note, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.outline_edit(true, input.read(cx).value().to_string(), cx);
@@ -850,7 +868,7 @@ impl WorkspaceView {
             })
             .detach();
             let search = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("搜索节点 · #标签 · @人 · is:todo")
+                InputState::new(window, cx).placeholder(strings.ui_search_node_tag_is_todo)
             });
             cx.subscribe_in(&search, window, |this, input, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -967,6 +985,7 @@ impl WorkspaceView {
         .track_scroll(&self.outliner.scroll)
         .size_full();
 
+        let match_count = rows.len();
         let mut breadcrumbs = div()
             .min_w_0()
             .flex_1()
@@ -981,7 +1000,7 @@ impl WorkspaceView {
                     .id("outline_home")
                     .cursor_pointer()
                     .hover(|s| s.text_color(theme.text_primary))
-                    .child("全部节点")
+                    .child(strings.ui_all_nodes)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.outline_zoom(None, window, cx)),
                     ),
@@ -1004,7 +1023,7 @@ impl WorkspaceView {
                         .truncate()
                         .cursor_pointer()
                         .child(if value.text.is_empty() {
-                            "未命名节点".to_owned()
+                            strings.ui_unnamed_node.to_owned()
                         } else {
                             value.text.clone()
                         })
@@ -1016,11 +1035,11 @@ impl WorkspaceView {
         }
         let view = cx.entity().downgrade();
         let more = Button::new("outline_more")
-            .label("···")
+            .icon(gpui_component::IconName::Ellipsis)
             .ghost()
             .small()
-            .tooltip("大纲操作")
-            .dropdown_menu(move |menu, _, _| Self::outline_menu(view.clone(), menu, None));
+            .tooltip(strings.ui_outline_operations)
+            .dropdown_menu(move |menu, _, _| Self::outline_menu(view.clone(), menu, strings, None));
         let header = div()
             .w_full()
             .flex()
@@ -1061,11 +1080,27 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
+                            .text_size(px(12.))
+                            .text_color(theme.text_muted)
+                            .child(match_count.to_string()),
+                    )
+                    .child(
+                        div()
                             .id("outline_close_search")
                             .size(px(24.))
                             .cursor_pointer()
                             .text_color(theme.text_muted)
-                            .child("×")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .hover(|s| s.bg(theme.hover_bg()))
+                            .child(
+                                svg()
+                                    .path("icons/x.svg")
+                                    .size(px(14.))
+                                    .text_color(theme.text_muted),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.close_outline_search(window, cx)
                             })),
@@ -1079,9 +1114,9 @@ impl WorkspaceView {
                     .text_size(px(12.))
                     .text_color(theme.text_muted)
                     .child(if self.outliner.picker == Some(true) {
-                        "选择镜像来源"
+                        strings.outline_mirror_source
                     } else {
-                        "选择链接目标"
+                        strings.ui_select_link_target
                     }),
             );
         }
@@ -1091,7 +1126,7 @@ impl WorkspaceView {
                 .py_6()
                 .text_color(theme.text_muted)
                 .text_size(px(font_size))
-                .child("没有匹配的节点")
+                .child(strings.ui_no_matching_node)
                 .into_any_element()
         } else {
             list.into_any_element()
@@ -1116,12 +1151,22 @@ impl WorkspaceView {
                     .items_center()
                     .text_size(px(12.))
                     .text_color(theme.text_muted)
-                    .child("备注与链接")
+                    .child(strings.ui_notes_and_links)
                     .child(
                         div()
                             .id("outline_close_details")
                             .cursor_pointer()
-                            .child("×")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .hover(|s| s.bg(theme.hover_bg()))
+                            .child(
+                                svg()
+                                    .path("icons/x.svg")
+                                    .size(px(14.))
+                                    .text_color(theme.text_muted),
+                            )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.outliner.details_open = false;
                                 window.focus(&this.focus_handle, cx);
@@ -1210,6 +1255,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let strings = self.state.strings;
         let n = &model.nodes[i];
         let value = &model.nodes[model.source(i)];
         let id = n.id.clone();
@@ -1304,14 +1350,17 @@ impl WorkspaceView {
                                 this.outline_toggle_fold(&fold_id, window, cx);
                             }))
                     })
-                    .child(if model.end(i) > i + 1 {
-                        if n.collapsed {
-                            "▸"
-                        } else {
-                            "▾"
-                        }
-                    } else {
-                        ""
+                    .when(model.end(i) > i + 1, |el| {
+                        el.child(
+                            svg()
+                                .path(if n.collapsed {
+                                    "icons/chevron-right.svg"
+                                } else {
+                                    "icons/chevron-down.svg"
+                                })
+                                .size(px(14.))
+                                .text_color(theme.text_muted),
+                        )
                     }),
             )
             .child(
@@ -1343,12 +1392,18 @@ impl WorkspaceView {
                             this.outline_zoom(Some(zoom_id.clone()), window, cx);
                         }
                     }))
-                    .child(if n.mirror.is_some() {
-                        "◇"
-                    } else if n.starred {
-                        "★"
+                    .child(if n.mirror.is_some() || n.starred {
+                        svg()
+                            .path(if n.mirror.is_some() {
+                                "icons/diamond.svg"
+                            } else {
+                                "icons/star.svg"
+                            })
+                            .size(px(14.))
+                            .text_color(theme.text_muted)
+                            .into_any_element()
                     } else {
-                        "•"
+                        div().child("•").into_any_element()
                     }),
             );
         if let Some(done) = value.done {
@@ -1359,7 +1414,16 @@ impl WorkspaceView {
                     .flex_shrink_0()
                     .cursor_pointer()
                     .text_color(theme.text_muted)
-                    .child(if done { "☑" } else { "☐" })
+                    .child(
+                        svg()
+                            .path(if done {
+                                "icons/check-square.svg"
+                            } else {
+                                "icons/square.svg"
+                            })
+                            .size(px(14.))
+                            .text_color(theme.text_muted),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.outline_menu_action("check", Some(&check_id), window, cx);
@@ -1369,12 +1433,16 @@ impl WorkspaceView {
         row = row.child(if editing {
             div()
                 .key_context("OutlineNode")
-                .on_action(cx.listener(|this, _: &crate::actions::OutlineIndent, window, cx| {
-                    this.outline_indent_node(false, window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &crate::actions::OutlineOutdent, window, cx| {
-                    this.outline_indent_node(true, window, cx);
-                }))
+                .on_action(
+                    cx.listener(|this, _: &crate::actions::OutlineIndent, window, cx| {
+                        this.outline_indent_node(false, window, cx);
+                    }),
+                )
+                .on_action(
+                    cx.listener(|this, _: &crate::actions::OutlineOutdent, window, cx| {
+                        this.outline_indent_node(true, window, cx);
+                    }),
+                )
                 .w_full()
                 .flex_1()
                 .min_w_0()
@@ -1431,7 +1499,12 @@ impl WorkspaceView {
                         this.outline_select(edit_id.clone(), window, cx);
                     }
                 }))
-                .child(outline_text(&value.text, None, &theme))
+                .child(outline_text(
+                    &value.text,
+                    None,
+                    &theme,
+                    strings.ui_enter_content,
+                ))
                 .into_any_element()
         });
         if !value.note.is_empty() || !model.backlinks(&n.id).is_empty() || value.text.contains("[[")
@@ -1445,14 +1518,19 @@ impl WorkspaceView {
                     .cursor_pointer()
                     .text_size(px(12.))
                     .text_color(theme.text_muted)
-                    .child("≡")
+                    .child(
+                        svg()
+                            .path("icons/note.svg")
+                            .size(px(14.))
+                            .text_color(theme.text_muted),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.outline_menu_action("note", Some(&id), window, cx)
                     })),
             );
         }
         row.context_menu(move |menu, _, _| {
-            Self::outline_menu(view.clone(), menu, Some(context_id.clone()))
+            Self::outline_menu(view.clone(), menu, strings, Some(context_id.clone()))
         })
         .into_any_element()
     }
@@ -1473,29 +1551,43 @@ impl WorkspaceView {
         // Consume even a boundary no-op; Tab must never fall through to focus traversal.
         cx.stop_propagation();
         window.prevent_default();
-        let Some(input) = self.outliner.input.clone() else { return; };
+        let Some(input) = self.outliner.input.clone() else {
+            return;
+        };
         if !self.outliner.editing || !input.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
-        if input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some()) {
+        if input.update(cx, |input, cx| {
+            input.marked_text_range(window, cx).is_some()
+        }) {
             return;
         }
-        let Some(mut outline) = self.state.doc().outline.clone() else { return; };
-        let Some(id) = self.outliner.input_node.clone() else { return; };
-        let Some(i) = outline.index(&id) else { return; };
+        let Some(mut outline) = self.state.doc().outline.clone() else {
+            return;
+        };
+        let Some(id) = self.outliner.input_node.clone() else {
+            return;
+        };
+        let Some(i) = outline.index(&id) else {
+            return;
+        };
         outline.indent(i, outdent);
         let selected = outline.index(&id).unwrap();
         // Outdenting a child of the focused root can move it outside that subtree.
         // Reveal the full outline so the edited node and its input stay mounted.
         if self.outliner.query.is_empty()
-            && !outline.visible_indices(self.outliner.zoom.as_deref()).contains(&selected)
+            && !outline
+                .visible_indices(self.outliner.zoom.as_deref())
+                .contains(&selected)
         {
             self.outliner.zoom = None;
         }
         let visible = if self.outliner.query.is_empty() {
             outline.visible_indices(self.outliner.zoom.as_deref())
         } else {
-            (0..outline.nodes.len()).filter(|&i| outline.matches(i, &self.outliner.query)).collect()
+            (0..outline.nodes.len())
+                .filter(|&i| outline.matches(i, &self.outliner.query))
+                .collect()
         };
         let row = visible.iter().position(|&i| i == selected);
         self.outliner.selected = Some(id);
@@ -1503,7 +1595,9 @@ impl WorkspaceView {
         // Only hierarchy changed: do not set_value/reset the native input and its selection.
         input.update(cx, |input, cx| input.focus(window, cx));
         if let Some(row) = row {
-            self.outliner.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            self.outliner
+                .scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
         }
         cx.notify();
     }
@@ -1644,7 +1738,12 @@ pub(super) fn trash_file_pair(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn outline_text(text: &str, done: Option<bool>, theme: &crate::theme::ThemeColors) -> StyledText {
+fn outline_text(
+    text: &str,
+    done: Option<bool>,
+    theme: &crate::theme::ThemeColors,
+    placeholder: &str,
+) -> StyledText {
     let mut source = text.to_owned();
     // Wiki-link labels remain readable in the canvas; editing exposes their identity.
     while let Some(start) = source.find("[[") {
@@ -1685,11 +1784,7 @@ fn outline_text(text: &str, done: Option<bool>, theme: &crate::theme::ThemeColor
         }
     }
     if display.is_empty() {
-        display.push_str(if text.is_empty() {
-            "输入内容…"
-        } else {
-            text
-        });
+        display.push_str(if text.is_empty() { placeholder } else { text });
     }
     StyledText::new(display).with_highlights(highlights)
 }

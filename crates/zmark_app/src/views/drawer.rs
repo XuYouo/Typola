@@ -297,12 +297,12 @@ pub fn render_drawer_with_search(
                 .child(Button::new("drawer_add_btn")
                     .icon(IconName::Plus).ghost().small().size(px(28.))
                     .text_color(theme.text_muted)
-                    .tooltip("新建或打开")
+                    .tooltip(strings.new_or_open)
                     .dropdown_menu(move |mut menu, _, _| {
                         let new_file = new_file.clone();
                         let on_new_draft = on_new_draft.clone();
                         let directory = new_directory.clone();
-                        menu = menu.item(PopupMenuItem::new("新建 Markdown 笔记").on_click(move |_, window, cx| {
+                        menu = menu.item(PopupMenuItem::new(strings.new_markdown_note).on_click(move |_, window, cx| {
                             if let (Some(callback), Some(dir)) = (&new_file, &directory) {
                                 callback(dir, window, cx);
                             } else {
@@ -312,7 +312,7 @@ pub fn render_drawer_with_search(
                         if let Some(callback) = &new_outline {
                             let callback = callback.clone();
                             let directory = new_directory.clone();
-                            menu = menu.item(PopupMenuItem::new("新建大纲笔记").on_click(move |_, window, cx| {
+                            menu = menu.item(PopupMenuItem::new(strings.new_outline_note).on_click(move |_, window, cx| {
                                 callback(directory.as_ref(), window, cx);
                             }));
                         }
@@ -596,7 +596,7 @@ pub fn render_drawer_with_search(
                                     .flex()
                                     .items_center()
                                     .gap_1()
-                                    .child(folder_create_menu(root.path.clone(), "drawer_root_row", search, theme))
+                                    .child(folder_create_menu(root.path.clone(), "drawer_root_row", search, theme, strings))
                                     .when(search.pinned_paths.contains(&root.path), |el| el.child(pin_badge(&root.path, search, theme, strings)));
 
                                 root_header = root_header.child(left_part).child(right_part);
@@ -1034,7 +1034,7 @@ fn render_file_tree_nodes(
                 .flex()
                 .items_center()
                 .gap_1()
-                .child(folder_create_menu(node.path.clone(), "drawer_dir_row", params, theme))
+                .child(folder_create_menu(node.path.clone(), "drawer_dir_row", params, theme, strings))
                 .when(params.pinned_paths.contains(&node.path), |el| el.child(pin_badge(&node.path, params, theme, strings)));
 
             let row_handler = params.on_row.clone();
@@ -1216,6 +1216,7 @@ struct FolderCreateMenuState {
 
 #[derive(IntoElement)]
 struct FolderCreateMenu {
+    strings: &'static I18nStrings,
     path: PathBuf,
     group: &'static str,
     text: Hsla,
@@ -1223,9 +1224,9 @@ struct FolderCreateMenu {
     new_outline: Option<Arc<dyn Fn(Option<&PathBuf>, &mut Window, &mut App)>>,
 }
 
-fn folder_create_menu(path: PathBuf, group: &'static str, params: &DrawerSearchParams, theme: &ThemeColors) -> FolderCreateMenu {
+fn folder_create_menu(path: PathBuf, group: &'static str, params: &DrawerSearchParams, theme: &ThemeColors, strings: &'static I18nStrings) -> FolderCreateMenu {
     FolderCreateMenu {
-        path, group, text: theme.text_muted,
+        path, group, strings, text: theme.text_muted,
         new_file: params.on_new_file.clone(),
         new_outline: params.on_new_outline.clone(),
     }
@@ -1233,6 +1234,7 @@ fn folder_create_menu(path: PathBuf, group: &'static str, params: &DrawerSearchP
 
 impl RenderOnce for FolderCreateMenu {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let strings = self.strings;
         let id: SharedString = format!("folder_create:{}", self.path.display()).into();
         let state = window.use_keyed_state(id.clone(), cx, |_, _| FolderCreateMenuState::default());
         let open = state.read(cx).open;
@@ -1276,11 +1278,11 @@ impl RenderOnce for FolderCreateMenu {
                 let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
                     if let Some(callback) = new_file {
                         let path = path.clone();
-                        menu = menu.item(PopupMenuItem::new("新建 Markdown 笔记")
+                        menu = menu.item(PopupMenuItem::new(strings.new_markdown_note)
                             .on_click(move |_, window, cx| callback(&path, window, cx)));
                     }
                     if let Some(callback) = new_outline {
-                        menu = menu.item(PopupMenuItem::new("新建大纲笔记")
+                        menu = menu.item(PopupMenuItem::new(strings.new_outline_note)
                             .on_click(move |_, window, cx| callback(Some(&path), window, cx)));
                     }
                     menu
@@ -1432,7 +1434,7 @@ fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElemen
         }
         if let Some(callback) = &new_outline {
             let callback = callback.clone(); let path = path.clone();
-            menu = menu.item(PopupMenuItem::new("新建大纲笔记")
+            menu = menu.item(PopupMenuItem::new(strings.new_outline_note)
                 .on_click(move |_,window,cx| callback(Some(&path),window,cx)));
         }
         if new_file.is_some() || new_outline.is_some() || new_folder.is_some() {
