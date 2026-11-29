@@ -13,6 +13,7 @@ pub struct SidebarSelection {
     pub focus: Option<DocKey>,
     anchor: Option<DocKey>,
     pub rows: HashMap<DocKey, Bounds<Pixels>>,
+    pub row_masks: HashMap<DocKey, ContentMask<Pixels>>,
     pub batch_bounds: Option<Bounds<Pixels>>,
     painted_key: Option<DocKey>,
     current: Option<Bounds<Pixels>>,
@@ -90,8 +91,10 @@ impl SidebarSelection {
 
 pub fn row_anchor(state: SharedSelection, key: DocKey) -> impl IntoElement {
     canvas(
-        move |bounds, _, _| {
-            state.lock().unwrap().rows.insert(key.clone(), bounds);
+        move |bounds, window, _| {
+            let mut state = state.lock().unwrap();
+            state.rows.insert(key.clone(), bounds);
+            state.row_masks.insert(key.clone(), window.content_mask());
         },
         |_, _, _, _| {},
     )
@@ -119,7 +122,9 @@ pub fn selection_layer(
             if state.selected.len() > 1 {
                 for key in &state.selected {
                     if let Some(bounds) = state.rows.get(key) {
-                        window.paint_quad(fill(*bounds, color).corner_radii(px(6.)));
+                        window.with_content_mask(state.row_masks.get(key).copied(), |window| {
+                            window.paint_quad(fill(*bounds, color).corner_radii(px(6.)));
+                        });
                     }
                 }
                 state.current = state
@@ -178,7 +183,10 @@ pub fn selection_layer(
                 target
             };
             state.current = Some(bounds);
-            window.paint_quad(fill(bounds, color).corner_radii(px(6.)));
+            let mask = state.focus.as_ref().and_then(|key| state.row_masks.get(key)).copied();
+            window.with_content_mask(mask, |window| {
+                window.paint_quad(fill(bounds, color).corner_radii(px(6.)));
+            });
             if delta < 1.0 {
                 window.request_animation_frame();
             }

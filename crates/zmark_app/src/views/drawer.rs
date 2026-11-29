@@ -322,7 +322,11 @@ pub fn render_drawer_with_search(
             .gap_1()
             .child(match active_tab {
                 DrawerTab::Files => {
-                    search.selection.lock().unwrap().rows.clear();
+                    {
+                        let mut selection = search.selection.lock().unwrap();
+                        selection.rows.clear();
+                        selection.row_masks.clear();
+                    }
                     let mut content = div().relative().flex().flex_col().gap_1()
                         .child(crate::views::sidebar_selection::selection_layer(search.selection.clone(), theme.control_selection_bg(), search.reduce_motion));
 
@@ -591,17 +595,6 @@ pub fn render_drawer_with_search(
                                 root_header = root_header.child(left_part).child(right_part);
                                 roots_section = roots_section.child(path_context_menu(root_header, root.path.clone(), search, theme, strings));
 
-                                let mut closing_search = search.clone();
-                                if !is_expanded && !is_missing {
-                                    if let Some(file) = retained_file(&root.tree, &root.path, search) {
-                                        let mut retained = Vec::new();
-                                        render_file_tree_nodes(std::slice::from_ref(&file), 0, root_idx, open_docs, active_key,
-                                            theme, strings, &search.search_query, search, &on_toggle_folder, &on_new_file_in_dir,
-                                            &on_select_file, &on_rename_file, &on_close_doc, &mut retained);
-                                        roots_section = roots_section.children(retained);
-                                        closing_search.hidden_paths.push(file.path);
-                                    }
-                                }
                                 if (is_expanded || value > 0.0) && !is_missing {
                                     let mut root_children_container = div().flex().flex_col().gap_0p5();
 
@@ -625,7 +618,7 @@ pub fn render_drawer_with_search(
                                             theme,
                                             strings,
                                             &search.search_query,
-                                            &closing_search,
+                                            search,
                                             &on_toggle_folder,
                                             &on_new_file_in_dir,
                                             &on_select_file,
@@ -674,7 +667,7 @@ pub fn render_drawer_with_search(
                                         );
                                     }
 
-                                    roots_section = roots_section.child(fading_children(root_children_container, is_expanded, value, root.path.clone()));
+                                    roots_section = roots_section.child(revealing_children(root_children_container, is_expanded, value, root.path.clone()));
                                 }
                             }
                         }
@@ -930,48 +923,22 @@ fn inline_rename(key: &DocKey, params: &DrawerSearchParams) -> Option<AnyElement
 const TREE_DIR_ROW_H: f32 = 28.0;
 const TREE_FILE_ROW_H: f32 = 48.0;
 
-/// Rows fade in ahead of the height reveal and, on collapse, only fade near the
-/// end, so content is clipped away while still readable instead of going grey first.
-fn folder_content_opacity(value: f32) -> f32 {
-    (value * 1.6).clamp(0.0, 1.0)
-}
-
 /// Native measured reveal owns height; settled closed children are not built.
-fn fading_children(children: Div, expanded: bool, value: f32, path: PathBuf) -> AnyElement {
-    // Settled content must participate in normal layout, without nested reveal masks.
-    if expanded && value >= 1.0 { return children.w_full().into_any_element(); }
+fn revealing_children(children: Div, expanded: bool, value: f32, path: PathBuf) -> AnyElement {
+    // Keep the reveal and its measured-height state mounted at progress 1.
+    // Replacing it with bare children resets the height on the next collapse.
     div().relative().w_full().flex_shrink_0().overflow_hidden()
+        // Animate the parent's gap_0p5 too, so mounting at zero height does
+        // not immediately push the following folder down by a full gap.
+        .mt(rems(-0.125 * (1.0 - value)))
         .child(gpui_base::Collapsible::new().w_full().open(expanded)
             .reveal(SharedString::from(format!("folder-reveal:{}", path.display())), value)
-            .content(children.w_full().flex_shrink_0().opacity(folder_content_opacity(value))))
+            .content(children.w_full().flex_shrink_0()))
         .when(!expanded, |el| {
             el.child(div().absolute().inset_0().occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation()))
         }).into_any_element()
-}
-
-/// A collapsed folder keeps only the singly selected file, with its real relative path.
-/// The projection is display-only: the tree, file identity and rename target stay intact.
-fn retained_file(nodes: &[FileTreeNode], parent: &std::path::Path, params: &DrawerSearchParams) -> Option<FileTreeNode> {
-    let selected = {
-        let selection = params.selection.lock().unwrap();
-        if selection.selected.len() != 1 { return None; }
-        selection.selected.iter().next()?.as_path()?.clone()
-    };
-    if !selected.starts_with(parent) || params.hidden_paths.iter().any(|path| selected.starts_with(path)) { return None; }
-    fn find(nodes: &[FileTreeNode], path: &std::path::Path) -> Option<FileTreeNode> {
-        for node in nodes {
-            if !node.is_dir && node.path == path { return Some(node.clone()); }
-            if node.is_dir && path.starts_with(&node.path) {
-                if let Some(file) = find(&node.children, path) { return Some(file); }
-            }
-        }
-        None
-    }
-    let mut node = find(nodes, &selected)?;
-    node.name = selected.strip_prefix(parent).ok()?.to_string_lossy().into_owned();
-    Some(node)
 }
 
 fn dir_matches_search(node: &FileTreeNode, q_lower: &str) -> bool {
@@ -1116,15 +1083,6 @@ fn render_file_tree_nodes(
                     .into_any_element(),
             );
 
-            let mut closing_params = params.clone();
-            if !is_expanded {
-                if let Some(file) = retained_file(&node.children, &node.path, params) {
-                    render_file_tree_nodes(std::slice::from_ref(&file), depth + 1, root_idx, open_docs, active_key,
-                        theme, strings, search_query, params, on_toggle_folder, on_new_file_in_dir,
-                        on_select_file, on_rename_file, on_close_doc, out);
-                    closing_params.hidden_paths.push(file.path);
-                }
-            }
             if is_expanded || value > 0.0 {
                 let mut children = Vec::new();
                 render_file_tree_nodes(
@@ -1136,7 +1094,7 @@ fn render_file_tree_nodes(
                     theme,
                     strings,
                     search_query,
-                    &closing_params,
+                    params,
                     on_toggle_folder,
                     on_new_file_in_dir,
                     on_select_file,
@@ -1144,7 +1102,7 @@ fn render_file_tree_nodes(
                     on_close_doc,
                     &mut children,
                 );
-                out.push(fading_children(div().flex().flex_col().gap_0p5().children(children), is_expanded, value, node.path.clone()));
+                out.push(revealing_children(div().flex().flex_col().gap_0p5().children(children), is_expanded, value, node.path.clone()));
             }
         } else {
             if !search_query.is_empty() && !node.name.to_lowercase().contains(&q_lower) {
@@ -1416,33 +1374,4 @@ fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElemen
         }
         menu
     })
-}
-
-#[cfg(test)]
-mod collapsed_selection_tests {
-    use super::{retained_file, DocKey, DrawerSearchParams, FileTreeNode, PathBuf};
-
-    #[test]
-    fn collapsed_projection_preserves_identity_and_respects_selection_and_hidden_paths() {
-        let file = FileTreeNode {
-            path: PathBuf::from("root/nested/note.md"), name: "note.md".into(),
-            is_dir: false, is_expanded: false, children: vec![], mtime: Some("today".into()),
-        };
-        let tree = vec![FileTreeNode {
-            path: PathBuf::from("root/nested"), name: "nested".into(),
-            is_dir: true, is_expanded: false, children: vec![file.clone()], mtime: None,
-        }];
-        let mut params = DrawerSearchParams::default();
-        params.selection.lock().unwrap().click(DocKey::Path(file.path.clone()), false, false);
-        let projected = retained_file(&tree, std::path::Path::new("root"), &params).unwrap();
-        assert_eq!(projected.name, PathBuf::from("nested").join("note.md").to_string_lossy());
-        assert_eq!(projected.path, file.path);
-        assert_eq!(projected.mtime, file.mtime);
-        assert_eq!(tree[0].children[0], file);
-        params.hidden_paths.push(PathBuf::from("root/nested"));
-        assert!(retained_file(&tree, std::path::Path::new("root"), &params).is_none());
-        params.hidden_paths.clear();
-        params.selection.lock().unwrap().click(DocKey::Path("other.md".into()), false, true);
-        assert!(retained_file(&tree, std::path::Path::new("root"), &params).is_none());
-    }
 }

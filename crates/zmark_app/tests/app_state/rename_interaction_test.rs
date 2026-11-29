@@ -432,7 +432,7 @@ async fn folder_expand_grows_the_tree_height_smoothly_instead_of_jumping(cx: &mu
     );
 
     // Collapse again and sample mid-animation: strictly in between, not a jump. The fixture
-    // folder is short, so its animation runs the 160 ms minimum; 40 ms is well inside it.
+    // folder is short, so its animation runs the 220 ms minimum; 40 ms is well inside it.
     toggle(cx);
     advance(cx, 40);
     let mid = height(cx);
@@ -440,4 +440,47 @@ async fn folder_expand_grows_the_tree_height_smoothly_instead_of_jumping(cx: &mu
         mid > collapsed + 1.0 && mid < expanded - 1.0,
         "mid-animation height {mid} must lie between {collapsed} and {expanded}"
     );
+}
+
+#[gpui::test]
+async fn collapsing_root_and_nested_folder_hides_the_active_file_without_closing_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let nested = dir.path().join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let file = nested.join("note.md");
+    std::fs::write(&file, "keep editing").unwrap();
+    let window = cx.add_window(|window, cx| {
+        let mut state = AppState::new_isolated(Document::new_scratch());
+        state.add_workspace_root(dir.path().to_path_buf()).unwrap();
+        state.load_file(file.clone()).unwrap();
+        state.drawer_open = true;
+        state.preferences.reduce_motion = true;
+        let view = WorkspaceView::new(state, cx);
+        window.focus(&view.focus_handle, cx);
+        view
+    });
+    let view = window.root(cx).unwrap();
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    let height = |cx: &mut VisualTestContext| {
+        // Each nested measured reveal updates its parent on the next frame.
+        for _ in 0..4 { cx.update(|window, cx| { window.draw(cx).clear(cx); }); }
+        f32::from(cx.debug_bounds("drawer_roots_section").unwrap().size.height)
+    };
+    let (root, nested, active) = cx.update(|_, cx| {
+        let state = &view.read(cx).state;
+        (state.workspace_roots[0].path.clone(), file.parent().unwrap().canonicalize().unwrap(), state.active_key().cloned())
+    });
+    let expanded = height(cx);
+    cx.update(|_, cx| view.update(cx, |ws, cx| ws.toggle_folder(0, &nested, cx)));
+    let nested_closed = height(cx);
+    assert!(expanded - nested_closed >= 48.0, "the active file must disappear with its nested folder");
+    cx.update(|_, cx| view.update(cx, |ws, cx| ws.toggle_folder(0, &root, cx)));
+    assert!((height(cx) - 28.0).abs() < 1.0, "a collapsed root contains only its header");
+    cx.update(|_, cx| view.update(cx, |ws, cx| ws.toggle_folder(0, &root, cx)));
+    assert!((height(cx) - nested_closed).abs() < 1.0, "reopening the root preserves the nested folder's collapsed state");
+    cx.update(|_, cx| {
+        let state = &view.read(cx).state;
+        assert_eq!(state.active_key(), active.as_ref());
+        assert_eq!(state.editor.to_text(), "keep editing");
+    });
 }
