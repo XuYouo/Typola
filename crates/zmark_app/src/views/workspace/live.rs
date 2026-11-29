@@ -997,6 +997,7 @@ impl WorkspaceView {
             let top = self.live_editor.tops[index];
             let offset = self.live_editor.offsets[index];
             let mut block = div()
+                .id(("live_line", index))
                 .absolute()
                 .left(px(left))
                 .top(px(top))
@@ -1014,7 +1015,28 @@ impl WorkspaceView {
                 )
                 .when(matches!(line.kind, LineKind::Table { header: true }), |d| {
                     d.bg(theme.bg)
-                });
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event, window, cx| {
+                        cx.stop_propagation();
+                        this.source_mouse_down(event, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(|this, event, window, cx| {
+                        cx.stop_propagation();
+                        this.source_mouse_down(event, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event, window, cx| {
+                        cx.stop_propagation();
+                        this.source_mouse_down(event, window, cx);
+                    }),
+                );
             if line.kind == LineKind::Rule {
                 block = block.child(
                     div()
@@ -1315,7 +1337,12 @@ impl WorkspaceView {
         let observed_scroll = scroll.offset();
         let scroll_watch = scroll.clone();
         div()
+            .id("live_markdown_editor")
             .size_full()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
             .relative()
             .overflow_hidden()
             .bg(theme.surface)
@@ -1414,6 +1441,10 @@ impl WorkspaceView {
                     },
                 )
                 .absolute()
+                // Keep input bounds and the caret on the viewport. An absolute
+                // child with auto insets otherwise follows the full-height scroll
+                // child's static position in a block container.
+                .inset_0()
                 .size_full(),
             )
             .into_any_element()
