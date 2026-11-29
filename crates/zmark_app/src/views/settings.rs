@@ -153,7 +153,13 @@ impl SettingsWindowView {
         if let Some(ws) = workspace.upgrade() {
             cx.observe(&ws, |this, ws, cx| {
                 let ws_ref = ws.read(cx);
+                if this.preferences.font_family != ws_ref.state.preferences.font_family
+                    || this.preferences.code_font_family != ws_ref.state.preferences.code_font_family {
+                    this.font_selects = None;
+                    this.font_select_subs.clear();
+                }
                 this.preferences = ws_ref.state.preferences.clone();
+                this.current_tab = ws_ref.state.settings_tab;
                 this.theme = ws_ref.state.theme.clone();
                 this.strings = ws_ref.state.strings;
                 this.update_status = ws_ref.update_status.clone();
@@ -349,6 +355,12 @@ impl SettingsWindowView {
         let Some(action) = self.recording_shortcut else {
             return false;
         };
+        if crate::actions::is_quit_shortcut(keystroke, os) {
+            self.stop_recording_shortcut();
+            self.shortcut_notice = None;
+            cx.notify();
+            return false;
+        }
         if keystroke.is_modifier_key() {
             return false;
         }
@@ -576,6 +588,9 @@ impl Render for SettingsWindowView {
                     this.shortcut_notice = None;
                 }
                 this.current_tab = tab;
+                if let Some(ws) = this.workspace.upgrade() {
+                    ws.update(cx, |ws, cx| { ws.state.set_settings_tab(tab); cx.notify(); });
+                }
                 cx.notify();
             });
         });
@@ -745,23 +760,6 @@ impl Render for SettingsWindowView {
                     ws.update(cx, |ws, cx| {
                         ws.state.set_show_tab_bar(enabled);
                         ws.reveal_active_tab();
-                        cx.notify();
-                    });
-                }
-                cx.notify();
-            });
-        });
-
-        let view_ie = cx.entity().clone();
-        let on_toggle_inline_edit = Arc::new(move |enabled: bool, _window: &mut Window, cx: &mut App| {
-            view_ie.update(cx, |this, cx| {
-                this.preferences.preview_inline_edit = enabled;
-                if let Some(ws) = this.workspace.upgrade() {
-                    ws.update(cx, |ws, cx| {
-                        ws.state.set_preview_inline_edit(enabled);
-                        if !enabled {
-                            ws.exit_block_edit(cx);
-                        }
                         cx.notify();
                     });
                 }
@@ -979,7 +977,6 @@ impl Render for SettingsWindowView {
                             auto_save_on_blur,
                             self.preferences.show_line_numbers,
                             self.preferences.show_tab_bar,
-                            self.preferences.preview_inline_edit,
                             tab_size,
                             line_height,
                             column_width,
@@ -989,7 +986,6 @@ impl Render for SettingsWindowView {
                             on_toggle_auto_save_on_blur,
                             on_toggle_line_numbers,
                             on_toggle_tab_bar,
-                            on_toggle_inline_edit,
                             on_set_tab_size,
                             on_set_line_height,
                             on_set_column_width,
@@ -1842,7 +1838,6 @@ fn render_editor_save_tab(
     auto_save_on_blur: bool,
     show_line_numbers: bool,
     show_tab_bar: bool,
-    preview_inline_edit: bool,
     tab_size: usize,
     line_height: f32,
     column_width: f32,
@@ -1852,7 +1847,6 @@ fn render_editor_save_tab(
     on_toggle_auto_save_on_blur: Arc<dyn Fn(bool, &mut Window, &mut App)>,
     on_toggle_line_numbers: Arc<dyn Fn(bool, &mut Window, &mut App)>,
     on_toggle_tab_bar: Arc<dyn Fn(bool, &mut Window, &mut App)>,
-    on_toggle_inline_edit: Arc<dyn Fn(bool, &mut Window, &mut App)>,
     on_set_tab_size: Arc<dyn Fn(usize, &mut Window, &mut App)>,
     on_set_line_height: Arc<dyn Fn(f32, &mut Window, &mut App)>,
     on_set_column_width: Arc<dyn Fn(f32, &mut Window, &mut App)>,
@@ -1861,7 +1855,6 @@ fn render_editor_save_tab(
     let t_asb = on_toggle_auto_save_on_blur;
     let t_ln = on_toggle_line_numbers;
     let t_tb = on_toggle_tab_bar;
-    let t_ie = on_toggle_inline_edit;
     let t_ts2 = on_set_tab_size.clone();
     let t_ts4 = on_set_tab_size;
 
@@ -1904,15 +1897,6 @@ fn render_editor_save_tab(
                     Some(strings.show_tab_bar_desc.into()),
                     render_ios_toggle("toggle_tab_bar", show_tab_bar, theme, move |_, window, cx| {
                         t_tb(!show_tab_bar, window, cx);
-                    }),
-                    theme,
-                )
-                .into_any_element(),
-                render_setting_row(
-                    strings.preview_inline_edit_label,
-                    Some(strings.preview_inline_edit_desc.into()),
-                    render_ios_toggle("toggle_inline_edit", preview_inline_edit, theme, move |_, window, cx| {
-                        t_ie(!preview_inline_edit, window, cx);
                     }),
                     theme,
                 )
@@ -2033,24 +2017,13 @@ fn render_language_tab(
         }))
 }
 
-pub fn shortcut_rows(strings: &I18nStrings) -> [(String, String); 6] {
+pub fn shortcut_rows(strings: &I18nStrings) -> [(String, String); 5] {
     let hint = crate::platform::shortcut_hint;
     [
         (hint("O"), strings.open_file.to_string()),
         (hint("S"), strings.save_file.to_string()),
         (format!("⇧{}", hint("E")), strings.export_html.to_string()),
         (hint("B"), strings.directory_drawer.to_string()),
-        (
-            [1, 2, 3]
-                .iter()
-                .map(|n| hint(&n.to_string()))
-                .collect::<Vec<_>>()
-                .join(" / "),
-            format!(
-                "{} / {} / {}",
-                strings.source_mode, strings.split_mode, strings.preview_mode
-            ),
-        ),
         (hint(","), strings.settings.to_string()),
     ]
 }
@@ -2101,7 +2074,7 @@ fn render_shortcuts_tab(
         .children(ShortcutGroup::ALL.into_iter().map(|group| {
             let group_actions: Vec<ShortcutActionId> = ShortcutActionId::ALL
                 .into_iter()
-                .filter(|a| a.group() == group)
+                .filter(|a| a.group() == group && !matches!(a, ShortcutActionId::ToggleSourceMode | ShortcutActionId::ToggleSplitMode | ShortcutActionId::TogglePreviewMode))
                 .collect();
             let count = group_actions.len();
             render_section(

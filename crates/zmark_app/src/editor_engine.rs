@@ -196,15 +196,24 @@ pub fn visual_to_physical(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotText {
+    Document(String),
+    Line { index: usize, text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EditorSnapshot {
-    text: String,
+    text: SnapshotText,
     cursor: (usize, usize),
     anchor: Option<(usize, usize)>,
     columns: Vec<std::ops::Range<usize>>,
 }
 
 impl EditorSnapshot {
-    fn bytes(&self) -> usize { self.text.len() + self.columns.len() * std::mem::size_of::<std::ops::Range<usize>>() + std::mem::size_of::<Self>() }
+    fn bytes(&self) -> usize {
+        let text = match &self.text { SnapshotText::Document(text) | SnapshotText::Line { text, .. } => text };
+        text.len() + self.columns.len() * std::mem::size_of::<std::ops::Range<usize>>() + std::mem::size_of::<Self>()
+    }
 }
 
 /// Per-document editor state kept while another document is active.
@@ -242,6 +251,7 @@ pub struct EditorEngine {
     selection_anchor: Option<(usize, usize)>,
     column_ranges: Vec<std::ops::Range<usize>>,
     pub revision: usize,
+    last_line_edit: Option<(usize, usize)>,
     undo_stack: Vec<EditorSnapshot>,
     redo_stack: Vec<EditorSnapshot>,
     undo_bytes: usize,
@@ -261,6 +271,7 @@ impl EditorEngine {
             selection_anchor: None,
             column_ranges: Vec::new(),
             revision: 0,
+            last_line_edit: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
@@ -302,6 +313,7 @@ impl EditorEngine {
 
     pub fn reset_text(&mut self, text: &str) {
         self.lines = Arc::new(split_lines(text));
+        self.last_line_edit = None;
         self.clear_selection();
         self.char_count = count_chars(&self.lines);
         self.cursor_line = self.cursor_line.min(self.lines.len() - 1);
@@ -391,12 +403,48 @@ impl EditorEngine {
     }
 
     fn snapshot(&self) -> EditorSnapshot {
-        EditorSnapshot { text: self.to_text(), cursor: self.cursor(), anchor: self.selection_anchor, columns: self.column_ranges.clone() }
+        self.snapshot_with_text(SnapshotText::Document(self.to_text()))
+    }
+
+    fn snapshot_with_text(&self, text: SnapshotText) -> EditorSnapshot {
+        EditorSnapshot { text, cursor: self.cursor(), anchor: self.selection_anchor, columns: self.column_ranges.clone() }
+    }
+
+    fn line_snapshot(&self, index: usize) -> EditorSnapshot {
+        self.snapshot_with_text(SnapshotText::Line { index, text: self.lines[index].clone() })
+    }
+
+    fn inverse_snapshot(&self, snapshot: &EditorSnapshot) -> EditorSnapshot {
+        match &snapshot.text {
+            SnapshotText::Document(_) => self.snapshot(),
+            SnapshotText::Line { index, .. } => self.line_snapshot(*index),
+        }
+    }
+
+    /// A precise fast path for one normal edit since the last rendered revision.
+    /// Coalesced or structural edits use the general projection rebuild.
+    pub fn single_line_edit_since(&self, revision: usize) -> Option<usize> {
+        self.last_line_edit.filter(|(before, _)| *before == revision && self.revision == revision + 1).map(|(_, line)| line)
+    }
+
+    fn push_line_snapshot(&mut self, index: usize) {
+        self.store_snapshot(self.line_snapshot(index));
+        self.last_line_edit = Some((self.revision, index));
     }
 
     fn restore_snapshot(&mut self, snapshot: EditorSnapshot) {
-        self.lines = Arc::new(split_lines(&snapshot.text));
-        self.char_count = count_chars(&self.lines);
+        match snapshot.text {
+            SnapshotText::Document(text) => {
+                self.lines = Arc::new(split_lines(&text));
+                self.char_count = count_chars(&self.lines);
+                self.last_line_edit = None;
+            }
+            SnapshotText::Line { index, text } => {
+                self.char_count = self.char_count - self.lines[index].chars().count() + text.chars().count();
+                Arc::make_mut(&mut self.lines)[index] = text;
+                self.last_line_edit = Some((self.revision, index));
+            }
+        }
         (self.cursor_line, self.cursor_col) = snapshot.cursor;
         self.selection_anchor = snapshot.anchor;
         self.column_ranges = snapshot.columns;
@@ -408,7 +456,11 @@ impl EditorEngine {
     pub fn can_redo(&self) -> bool { !self.redo_stack.is_empty() }
 
     pub fn push_snapshot(&mut self) {
-        let snapshot = self.snapshot();
+        self.last_line_edit = None;
+        self.store_snapshot(self.snapshot());
+    }
+
+    fn store_snapshot(&mut self, snapshot: EditorSnapshot) {
         self.undo_bytes += snapshot.bytes();
         self.undo_stack.push(snapshot);
         trim_stack(&mut self.undo_stack, &mut self.undo_bytes);
@@ -632,7 +684,7 @@ impl EditorEngine {
     pub fn undo(&mut self) -> bool {
         if let Some(prev) = self.undo_stack.pop() {
             self.undo_bytes = self.undo_bytes.saturating_sub(prev.bytes());
-            let current = self.snapshot();
+            let current = self.inverse_snapshot(&prev);
             self.redo_bytes += current.bytes();
             self.redo_stack.push(current);
             trim_stack(&mut self.redo_stack, &mut self.redo_bytes);
@@ -646,7 +698,7 @@ impl EditorEngine {
     pub fn redo(&mut self) -> bool {
         if let Some(next) = self.redo_stack.pop() {
             self.redo_bytes = self.redo_bytes.saturating_sub(next.bytes());
-            let current = self.snapshot();
+            let current = self.inverse_snapshot(&next);
             self.undo_bytes += current.bytes();
             self.undo_stack.push(current);
             trim_stack(&mut self.undo_stack, &mut self.undo_bytes);

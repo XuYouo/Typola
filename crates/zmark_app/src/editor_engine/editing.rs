@@ -96,7 +96,7 @@ impl EditorEngine {
                 let a = byte_offset_for_char(line, start.1).ok_or("Invalid start")?;
                 let b = byte_offset_for_char(line, end.1).ok_or("Invalid end")?;
                 if &line[a..b] != replacement {
-                    self.push_snapshot();
+                    self.push_line_snapshot(start.0);
                     Arc::make_mut(&mut self.lines)[start.0].replace_range(a..b, replacement);
                     self.char_count = self.char_count - range.len() + replacement.chars().count();
                     self.revision += 1;

@@ -242,7 +242,7 @@ pub enum ShortcutActionId {
 }
 
 impl ShortcutActionId {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 14] = [
         Self::OpenFileDialog,
         Self::NewDraft,
         Self::SaveFile,
@@ -251,9 +251,6 @@ impl ShortcutActionId {
         Self::ToggleDrawer,
         Self::ToggleSidebarTab,
         Self::UndoSidebarRemoval,
-        Self::ToggleSourceMode,
-        Self::ToggleSplitMode,
-        Self::TogglePreviewMode,
         Self::ToggleSettings,
         Self::FindInFile,
         Self::FindNext,

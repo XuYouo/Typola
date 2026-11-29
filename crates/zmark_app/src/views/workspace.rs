@@ -22,6 +22,7 @@ mod source;
 mod find;
 mod tabs;
 mod block_edit;
+mod live;
 pub use block_edit::{BlockEdit, BlockEditorSlot};
 pub use source::{SourceCommand, SourceComposition, SourceDrag, SourceRow};
 
@@ -181,6 +182,7 @@ pub struct WorkspaceView {
     pub drawer_closing: bool,
     drawer_close_task: Option<Task<()>>,
     pub settings_window: Option<WindowHandle<gpui_component::Root>>,
+    settings_window_opening: bool,
     pub copied_code_hash: Option<(u64, std::time::Instant)>,
     pub last_scroll_origin: Option<(ScrollOrigin, std::time::Instant)>,
     pub lightbox: LightboxState,
@@ -196,7 +198,6 @@ pub struct WorkspaceView {
     dirty_pulse_generation: u64,
     export_press_generation: u64,
     update_press_generation: u64,
-    settings_press_generation: u64,
     tab_bar_scroll: ScrollHandle,
     pub update_config: UpdateConfig,
     pub update_status: UpdateStatus,
@@ -216,6 +217,7 @@ pub struct WorkspaceView {
     pub preview_content_bounds: Option<Bounds<Pixels>>,
     pub editor_content_bounds: Option<Bounds<Pixels>>,
     pub source_rows: Arc<std::sync::Mutex<Vec<SourceRow>>>,
+    live_editor: live::LiveEditor,
     pub source_composition: Option<SourceComposition>,
     pub source_drag: Option<SourceDrag>,
     /// Press, released flag, and whether it landed in the block editor.
@@ -379,6 +381,7 @@ impl WorkspaceView {
             drawer_closing: false,
             drawer_close_task: None,
             settings_window: None,
+            settings_window_opening: false,
             copied_code_hash: None,
             last_scroll_origin: None,
             lightbox: LightboxState::new(),
@@ -393,7 +396,6 @@ impl WorkspaceView {
             dirty_pulse_generation: 0,
             export_press_generation: 0,
             update_press_generation: 0,
-            settings_press_generation: 0,
             tab_bar_scroll: ScrollHandle::new(),
             update_config,
             update_status: UpdateStatus::Idle,
@@ -412,6 +414,7 @@ impl WorkspaceView {
             preview_content_bounds: None,
             editor_content_bounds: None,
             source_rows: Arc::new(std::sync::Mutex::new(Vec::new())),
+            live_editor: live::LiveEditor::default(),
             source_composition: None,
             source_drag: None,
             source_click_after_composition: None,
@@ -735,6 +738,34 @@ impl WorkspaceView {
         let debounce = parse_debounce(self.state.doc().buffer.len());
         self.parse_task = None;
         self.parse_paused = debounce.is_none();
+        if self.is_live_markdown() {
+            if let Some(delay) = debounce {
+                let document = self.state.active.clone();
+                let revision = self.state.editor.revision;
+                self.parse_task = Some(cx.spawn(async move |this, app| {
+                    app.background_executor().timer(delay).await;
+                    let snapshot = this.read_with(app, |this, _| {
+                        (this.state.active == document && this.state.editor.revision == revision)
+                            .then(|| this.state.editor.lines.clone())
+                    }).ok().flatten();
+                    let Some(lines) = snapshot else { return; };
+                    let (text, parsed) = app.background_executor().spawn(async move {
+                        let text = lines.join("\n");
+                        drop(lines);
+                        let parsed = zmark_core::ast::parse_markdown(&text);
+                        (text, parsed)
+                    }).await;
+                    let _ = this.update(app, |this, cx| {
+                        if this.state.active != document || !this.state.accept_editor_parse(revision, text, parsed) { return; }
+                        this.prune_syntax_state();
+                        this.invalidate_preview_list();
+                        cx.notify();
+                    });
+                }));
+            }
+            cx.notify();
+            return;
+        }
         self.schedule_syntax_parse(cx);
         if let Some(delay) = debounce {
             self.parse_task = Some(cx.spawn(async move |this, app| {
@@ -1091,6 +1122,7 @@ impl WorkspaceView {
         &mut self,
         window: &Window,
     ) -> Arc<Vec<crate::editor_engine::VisualLine>> {
+        if self.is_live_markdown() { return self.cached_visual_lines.clone(); }
         let max_width_px = self.compute_editor_max_width_px(window);
         let font_size = self.state.preferences.font_size;
         let rev = self.state.editor.revision;
@@ -2109,10 +2141,10 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        let mode = if self.state.doc().path.as_ref().is_some_and(|p| !zmark_core::file_ops::is_markdown(p)) {
-            ViewMode::Source
-        } else { mode };
+    pub fn set_view_mode(&mut self, _mode: ViewMode, cx: &mut Context<Self>) {
+        // Old action IDs remain readable in saved shortcut preferences. All
+        // documents now use one editor; Markdown chooses its rich projection.
+        let mode = ViewMode::Source;
         if mode == ViewMode::Source {
             self.exit_block_edit(cx);
         }
@@ -2641,6 +2673,7 @@ impl WorkspaceView {
     }
 
     pub fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        if self.settings_window_opening || self.workspace_shortcut_blocked() { return; }
         if let Some(existing) = &self.settings_window {
             if existing
                 .update(cx, |_, window, _| {
@@ -2651,6 +2684,8 @@ impl WorkspaceView {
                 return;
             }
         }
+        self.settings_window = None;
+        self.settings_window_opening = true;
         let workspace = cx.entity().clone();
         let ws = cx.entity().downgrade();
         let preferences = self.state.preferences.clone();
@@ -2677,11 +2712,17 @@ impl WorkspaceView {
                     cx.new(|cx| gpui_component::Root::new(view, window, cx))
                 },
             );
-            if let Ok(h) = handle {
-                let _ = workspace.update(cx, |this, _cx| {
-                    this.settings_window = Some(h);
-                });
-            }
+            let _ = workspace.update(cx, |this, cx| {
+                this.settings_window_opening = false;
+                match handle {
+                    Ok(h) => {
+                        this.settings_window = Some(h);
+                        let _ = h.update(cx, |_, window, _| window.activate_window());
+                    }
+                    Err(error) => this.error_banner = Some(format!("打开设置失败：{error}")),
+                }
+                cx.notify();
+            });
         });
     }
 
@@ -3498,13 +3539,18 @@ impl WorkspaceView {
         allow
     }
 
-    /// Re-fronts the main window when macOS activates the app (Dock click).
-    ///
-    /// GPUI's macOS reopen callback only runs when no window is visible, so an
-    /// app whose window is behind another app or on another Space gets no
-    /// application-level handling. Ordering the existing window front on the
-    /// inactive → active transition covers both cases and is idempotent when
-    /// the window is already frontmost.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_busy {
+            self.error_banner = Some("文件操作正在进行，请完成后退出。".into());
+            cx.notify();
+            return;
+        }
+        self.pending_restart = false;
+        if self.on_window_should_close(Some(window), cx) { cx.quit(); }
+    }
+
+    /// Refresh documents on activation without ordering this window above an
+    /// auxiliary window opened by the same mouse event.
     pub fn install_window_activation_observer(
         &mut self,
         window: &mut Window,
@@ -3520,11 +3566,6 @@ impl WorkspaceView {
                     Err(error) => this.error_banner = Some(format!("检查磁盘文件失败：{error}")),
                 }
                 cx.notify();
-            }
-            if cfg!(target_os = "macos")
-                && crate::platform::should_front_window(this.window_was_active, active)
-            {
-                window.activate_window();
             }
             this.window_was_active = active;
         });
@@ -3549,7 +3590,7 @@ impl WorkspaceView {
     ) -> impl IntoElement {
         let is_macos = cfg!(target_os = "macos");
         let drawer_open = self.state.drawer_open;
-        let view_mode = self.state.view_mode;
+        let view_mode = if self.is_live_markdown() { ViewMode::Preview } else { ViewMode::Source };
         let strings = self.state.strings;
         let auto_save = self.state.preferences.auto_save && self.state.doc().path.is_some();
         let show_tabs = self.state.preferences.show_tab_bar && self.state.active.is_some();
@@ -3564,24 +3605,6 @@ impl WorkspaceView {
             strings.directory_drawer,
             prefs,
             zmark_core::config::ShortcutActionId::ToggleDrawer,
-            os,
-        );
-        let tip_source = crate::actions::label_with_shortcut(
-            strings.source_mode,
-            prefs,
-            zmark_core::config::ShortcutActionId::ToggleSourceMode,
-            os,
-        );
-        let tip_split = crate::actions::label_with_shortcut(
-            strings.split_mode,
-            prefs,
-            zmark_core::config::ShortcutActionId::ToggleSplitMode,
-            os,
-        );
-        let tip_preview = crate::actions::label_with_shortcut(
-            strings.preview_mode,
-            prefs,
-            zmark_core::config::ShortcutActionId::TogglePreviewMode,
             os,
         );
         let tip_find = crate::actions::label_with_shortcut(
@@ -3826,57 +3849,6 @@ impl WorkspaceView {
                     .gap_2()
                     .child(
                         div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(crate::views::slide_thumb::SlideThumb::new(
-                                "mode_switch_thumb",
-                                match view_mode { ViewMode::Source => 0, ViewMode::Split => 1, ViewMode::Preview => 2 },
-                                crate::views::slide_thumb::SlotLayout::Row { width: 28.0 },
-                                div().size_full().rounded(px(6.)).bg(mode_tab_colors(true, theme).0),
-                            ).gap(4.0))
-                            .child(render_mode_icon_tab(
-                                "btn_mode_source",
-                                tip_source,
-                                view_mode == ViewMode::Source,
-                                theme,
-                                render_source_mode_icon(
-                                    mode_tab_colors(view_mode == ViewMode::Source, theme).1,
-                                ),
-                                cx.listener(|this, _, _window, cx| {
-                                    this.set_view_mode(ViewMode::Source, cx);
-                                }),
-                            ))
-                            .when(self.state.doc().path.as_ref().is_none_or(|p| zmark_core::file_ops::is_markdown(p)), |el| { el
-                            .child(render_mode_icon_tab(
-                                "btn_mode_split",
-                                tip_split,
-                                view_mode == ViewMode::Split,
-                                theme,
-                                render_split_mode_icon(
-                                    mode_tab_colors(view_mode == ViewMode::Split, theme).1,
-                                ),
-                                cx.listener(|this, _, _window, cx| {
-                                    this.set_view_mode(ViewMode::Split, cx);
-                                }),
-                            ))
-                            .child(render_mode_icon_tab(
-                                "btn_mode_preview",
-                                tip_preview,
-                                view_mode == ViewMode::Preview,
-                                theme,
-                                render_preview_mode_icon(
-                                    mode_tab_colors(view_mode == ViewMode::Preview, theme).1,
-                                ),
-                                cx.listener(|this, _, _window, cx| {
-                                    this.set_view_mode(ViewMode::Preview, cx);
-                                }),
-                            ))
-                            }),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -3934,19 +3906,17 @@ impl WorkspaceView {
                                     this.trigger_export_html(window, cx);
                                 }),
                             ))
-                            .child(render_animated_icon_button(
-                                "btn_settings",
-                                tip_settings,
-                                theme,
-                                render_settings_icon(theme.text_muted),
-                                reduce_motion,
-                                self.settings_press_generation,
-                                cx.listener(|this, _, _window, cx| {
-                                    this.settings_press_generation =
-                                        this.settings_press_generation.wrapping_add(1);
+                            .child(div().id("btn_settings")
+                                .tooltip(move |_, cx| { let text = tip_settings.clone(); cx.new(|_| TooltipView { text }).into() })
+                                .size(px(28.)).rounded(px(6.)).cursor_pointer()
+                                .flex().items_center().justify_center()
+                                .hover(|s| s.bg(theme.hover_bg()))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.open_settings_window(cx);
-                                }),
-                            )),
+                                }))
+                                .child(render_settings_icon(theme.text_muted))),
                     ).into_any_element() }
 )
             .when(cfg!(target_os = "windows") && !is_fullscreen, |el| {
@@ -4140,10 +4110,9 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hide_live_caret();
         self.refresh_find();
-        if self.state.doc().path.as_ref().is_some_and(|p| !zmark_core::file_ops::is_markdown(p)) {
-            self.state.view_mode = ViewMode::Source;
-        }
+        self.state.view_mode = ViewMode::Source;
         if self.lightbox.is_open || self.lightbox_sharp.is_some() {
             self.lightbox.update_viewport(window.viewport_size());
             self.schedule_lightbox_sharp(window, cx);
@@ -4377,7 +4346,7 @@ impl Render for WorkspaceView {
             }
         }
 
-        if !self.syntax_defer_armed {
+        if !self.is_live_markdown() && !self.syntax_defer_armed {
             self.syntax_defer_armed = true;
             let view_defer = cx.entity().clone();
             cx.defer(move |cx| {
@@ -4413,6 +4382,9 @@ impl Render for WorkspaceView {
 
         let block_editor = self.block_editor_slot(window, cx);
         let block_motions = self.sample_block_motions(window);
+        let live_editor = if self.state.active.is_some() && self.is_live_markdown() {
+            Some(self.render_live_editor(window, cx))
+        } else { None };
         let is_dirty = self.state.is_dirty();
         (self.dirty_pulse_generation, self.was_dirty) = crate::views::motion::advance_dirty_generation(
             self.was_dirty,
@@ -4528,6 +4500,16 @@ impl Render for WorkspaceView {
         let on_select_heading =
             Arc::new(move |block_idx: usize, window: &mut Window, cx: &mut App| {
                 view_heading.update(cx, |this, cx| {
+                    if this.is_live_markdown() {
+                        if let Some(anchor) = this.state.doc().parsed.anchors.get(block_idx) {
+                            let line = anchor.source_line_start.saturating_sub(1);
+                            let col = this.live_line(line).map_or(0, zmark_core::live::LiveLine::content_start);
+                            this.state.editor.set_cursor(line, col);
+                            this.live_editor.reveal = true;
+                            cx.notify();
+                        }
+                        return;
+                    }
                     this.cancel_pending_preview_seek();
                     this.end_preview_scroll_drag();
                     this.cancel_synced_scroll();
@@ -5652,7 +5634,9 @@ impl Render for WorkspaceView {
                                     } else {
                                         let text_start = self.editor_text_start_offset(window);
                                         let gutter_width = text_start - crate::views::editor::EDITOR_CONTAINER_PADDING_X - crate::views::editor::EDITOR_ROW_PADDING_X - crate::views::editor::EDITOR_GUTTER_MARGIN_RIGHT;
-                                        match view_mode {
+                                        if let Some(live_editor) = live_editor {
+                                            live_editor
+                                        } else { match view_mode {
                                             ViewMode::Source => {
                                                 let view_bounds = cx.entity().clone();
                                                 div()
@@ -5901,7 +5885,7 @@ impl Render for WorkspaceView {
                                                         }),
                                                 )
                                                 .into_any_element(),
-                                        }
+                                        } }
                                     })
                             })
                     )
@@ -6261,45 +6245,6 @@ where
     )
 }
 
-fn render_mode_icon_tab<F>(
-    tab_id: &'static str,
-    tooltip_text: impl Into<String>,
-    active: bool,
-    theme: &crate::theme::ThemeColors,
-    icon: impl IntoElement + 'static,
-    handler: F,
-) -> impl IntoElement
-where
-    F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-{
-    let text = tooltip_text.into();
-    let (bg_color, text_color) = mode_tab_colors(active, theme);
-    let base = div()
-        .id(tab_id)
-        .tooltip(move |_window, cx| {
-            let t = text.clone();
-            cx.new(|_| TooltipView { text: t }).into()
-        })
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(6.))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, handler);
-
-    if active {
-        // The background is the sliding thumb behind the group, not this button.
-        let _ = bg_color;
-        base.text_color(text_color).child(icon)
-    } else {
-        base.text_color(text_color)
-            .hover(|s| s.bg(theme.hover_bg()).text_color(theme.text_primary))
-            .child(icon)
-    }
-}
-
 fn render_modal_button(
     id: &'static str,
     label: String,
@@ -6437,24 +6382,6 @@ fn render_window_close_icon(color: Hsla) -> impl IntoElement {
 fn render_sidebar_icon(color: Hsla) -> impl IntoElement {
     svg()
         .path("icons/panel-left.svg")
-        .size(px(16.))
-        .text_color(color)
-}
-
-fn render_source_mode_icon(color: Hsla) -> impl IntoElement {
-    svg().path("icons/code.svg").size(px(16.)).text_color(color)
-}
-
-fn render_split_mode_icon(color: Hsla) -> impl IntoElement {
-    svg()
-        .path("icons/columns-2.svg")
-        .size(px(16.))
-        .text_color(color)
-}
-
-fn render_preview_mode_icon(color: Hsla) -> impl IntoElement {
-    svg()
-        .path("icons/book-open.svg")
         .size(px(16.))
         .text_color(color)
 }

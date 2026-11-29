@@ -1620,7 +1620,7 @@ fn fade_in_card(card: AnyElement, reduce_motion: bool, id: String) -> AnyElement
     )
 }
 
-fn render_mermaid_diagram(
+pub(crate) fn render_mermaid_diagram(
     code: &str,
     theme: &ThemeColors,
     strings: &'static I18nStrings,

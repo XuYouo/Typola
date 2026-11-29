@@ -28,8 +28,8 @@ pub fn parse_debounce(bytes: usize) -> Option<Duration> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewMode {
-    Source,
     #[default]
+    Source,
     Split,
     Preview,
 }
@@ -531,7 +531,7 @@ impl AppState {
             _isolated_preferences_dir: None,
             welcome_key: None,
             editor,
-            view_mode: ViewMode::Split,
+            view_mode: ViewMode::Source,
             drawer_open: false,
             drawer_tab: DrawerTab::Files,
             settings_tab: SettingsTab::Appearance,
@@ -815,6 +815,13 @@ impl AppState {
     /// Parses the buffer now, ignoring the debounce tier.
     pub fn parse_now(&mut self) -> bool {
         self.doc_mut().reparse()
+    }
+
+    pub fn accept_editor_parse(&mut self, revision: usize, text: String, parsed: zmark_core::ast::ParsedDocument) -> bool {
+        if self.active.is_none() || self.editor.revision != revision { return false; }
+        self.doc_mut().set_parsed_buffer(text, parsed);
+        self.editor_dirty = false;
+        true
     }
 
     pub fn parse_is_stale(&self) -> bool {

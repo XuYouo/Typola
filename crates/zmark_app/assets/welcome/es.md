@@ -2,7 +2,7 @@
 
 ![Espacio de trabajo en tiempo real de ZMark](zmark-asset://welcome/hero.svg)
 
-> Un editor de Markdown local y espacio de lectura nativo ultrarrápido construido con **Rust + GPUI**.<br/>Edita cualquier línea a la izquierda y mira cómo la vista previa responde con desplazamiento suave sincronizado a la derecha.
+> Un editor de Markdown local y espacio de lectura nativo ultrarrápido construido con **Rust + GPUI**.<br/>Edite el documento formateado directamente; Markdown se actualiza al escribir.
 
 [toc]
 
@@ -11,10 +11,10 @@
 ## 1. Qué puedes hacer con ZMark
 
 1. **Archivos locales y borradores**: pulsa `Cmd+O` para abrir un `.md`, `Cmd+N` para crear un borrador o **arrastra y suelta archivos, carpetas e imágenes** dentro de la ventana.
-2. **Tres modos de vista**: cambia al instante entre **Código** (`Cmd+1`), **Dividida** (`Cmd+2`) y **Vista previa** (`Cmd+3`) con sincronización fluida por bloques.
+2. **Edición en vivo: títulos, listas y texto formateado en una sola vista.**
 3. **Barra lateral y tabla de contenidos `[toc]`**: `Cmd+Shift+B` abre las carpetas y `Cmd+Shift+O` alterna con **Esquema**; además, `[toc]` crea un índice compacto clicable en el documento.
 4. **Guardar, renombrar y exportar HTML**: `Cmd+S` guarda, un **doble clic en el título** renombra en el acto y `Cmd+Shift+E` exporta HTML autónomo.
-5. **7 paletas y atajos personalizables**: pulsa `Cmd+,` para personalizar 19 colores y **17 atajos regrabables con un clic**.
+5. **8 paletas y atajos personalizables**: pulsa `Cmd+,` para personalizar 19 colores y **18 atajos regrabables con un clic**.
 6. **SVG vectorial y visor HiDPI**: haz clic en imágenes locales, gráficos SVG o diagramas Mermaid para abrir el visor con zoom.
 
 ---
@@ -24,12 +24,12 @@
 Prueba cada punto y luego cambia su `[ ]` por `[x]` en el código fuente de la izquierda:
 
 - [ ] **Fuentes separadas para texto y código**: abre los ajustes con `Cmd+,` y elige la **Fuente del texto** y la **Fuente del código** en **Apariencia → Fuentes**. Las listas permiten buscar las fuentes instaladas. La fuente del texto también se usa en la interfaz.
-- [ ] **Arrastra el ancho de lectura**: pasa a la vista previa con `Cmd+3` y arrastra cualquier borde de la columna de texto. Con doble clic en el borde vuelve al ancho predeterminado. **Editor y Guardar → Ancho de lectura** también tiene valores predefinidos.
+- [ ] Ancho de lectura: elíjalo en Ajustes → Editor y guardado.
 - [ ] **Cambia el ancho de la barra lateral**: muéstrala con `Cmd+Shift+B` y arrastra su borde derecho. Con doble clic vuelve al ancho predeterminado.
 - [ ] **Fija los archivos que más usas**: haz clic derecho en un archivo o carpeta de la barra lateral y elige **Fijar arriba**. Pasará al principio de su carpeta.
 - [ ] **Gestos en el visor**: haz clic en una ilustración o diagrama más abajo. Haz zoom con la rueda del ratón o pellizcando el trackpad, y desplázate con dos dedos en un trackpad de Mac. La dirección del desplazamiento sigue el ajuste del sistema.
 - [ ] **Activar la barra de pestañas**: pulsa `Cmd+,` para abrir los ajustes y activa **Mostrar barra de pestañas** en **Editor y guardado**. Los documentos abiertos pasan a ser pestañas en la cabecera; arrastra para reordenarlas y usa `Ctrl+Tab` para cambiar.
-- [ ] **Editar directamente en la vista previa**: en la misma página activa **Editar en la vista previa**, pulsa `Cmd+3` para la vista previa y haz clic en un párrafo, una lista o un bloque de código. Se convierte allí mismo en su Markdown fuente; `Esc` para terminar.
+- [ ] Tema Notion y cursor suave: elija Notion en Apariencia. Reducir movimiento desactiva la animación.
 - [ ] **Abrir archivos rápido**: pulsa `Cmd+O` para elegir un archivo, o haz clic en **Abrir archivo o carpeta** en la parte superior de la barra lateral para elegir un archivo o añadir una carpeta entera. También puedes **arrastrar** un archivo `.md` o una carpeta desde el Finder o el gestor de archivos a la ventana; la carpeta aparece en la barra lateral.
 - [ ] **Sigue donde lo dejaste**: al abrirse, ZMark vuelve a abrir los archivos que tenías abiertos al salir. Al hacer doble clic en un archivo `.md` en el Finder o el gestor de archivos, se abre ese archivo directamente.
 
@@ -62,7 +62,6 @@ Prueba cada punto y luego cambia su `[ ]` por `[x]` en el código fuente de la i
 | Función | Atajo (Mac / Win & Linux) | Detalle |
 | --- | --- | --- |
 | Abrir / Nuevo borrador | `Cmd+O` / `Cmd+N` | Gestiona archivos locales y borradores a la vez |
-| Código / Dividida / Vista previa | `Cmd+1` / `Cmd+2` / `Cmd+3` | Desplazamiento suave sincronizado por bloque |
 | Barra lateral / Esquema | `Cmd+Shift+B` / `Cmd+Shift+O` | Árbol de carpetas, filtro y salto por títulos |
 | Buscar en el documento | `Cmd+F` (`Cmd+G` siguiente) | Coincidencias resaltadas al instante |
 | Exportar HTML autónomo | `Cmd+Shift+E` | HTML autónomo con estilos tipográficos integrados |
@@ -81,7 +80,7 @@ fn main() {
 ```json
 {
   "editor": "ZMark",
-  "views": ["source", "split", "preview"],
+  "views": ["live"],
   "tocBlock": true,
   "vectorSvgLightbox": true
 }

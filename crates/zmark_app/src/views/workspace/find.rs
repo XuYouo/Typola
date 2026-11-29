@@ -223,6 +223,12 @@ impl WorkspaceView {
         self.state
             .editor
             .set_selection_offsets(range.start, range.end, false);
+        if self.is_live_markdown() {
+            self.live_editor.reveal = true;
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return;
+        }
         let (line, col) = self.state.editor.position_for_offset(range.start);
         let visual = self.compute_visual_lines(window);
         let row = visual

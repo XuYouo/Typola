@@ -86,6 +86,8 @@ fn main() {
             });
             let focus_handle = view.read(cx).focus_handle.clone();
             window.focus(&focus_handle, cx);
+            #[cfg(target_os = "macos")]
+            zmark_app::native_menu::init(&view, window, cx);
 
             let view_close = view.clone();
             window.on_window_should_close(cx, move |window, cx| {
@@ -134,7 +136,8 @@ fn main() {
                 zmark_app::frame_probe::run(scenario, view.clone(), window, cx);
             }
 
-            cx.new(|cx| gpui_component::Root::new(view, window, cx))
+            let hosted = WorkspaceView::cached_with_caret(view, cx);
+            cx.new(|cx| gpui_component::Root::new(hosted, window, cx))
         })
         .unwrap();
     });

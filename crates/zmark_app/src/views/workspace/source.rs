@@ -260,7 +260,7 @@ impl WorkspaceView {
         }
     }
 
-    fn source_changed(&mut self, revision: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn source_changed(&mut self, revision: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.block_edit.is_some() && !self.block_caret_inside() {
             self.exit_block_edit(cx);
         }
@@ -309,7 +309,7 @@ impl WorkspaceView {
                 if let Some(text) = self.state.editor.selected_text() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     if matches!(command, SourceCommand::Cut) {
-                        self.state.editor.delete_selection();
+                        if !self.live_delete_selection() { self.state.editor.delete_selection(); }
                     }
                 }
             }
@@ -329,7 +329,7 @@ impl WorkspaceView {
                 None => self.state.editor.select_all(),
             },
             SourceCommand::Delete => {
-                self.state.editor.delete_selection();
+                if !self.live_delete_selection() { self.state.editor.delete_selection(); }
             }
             SourceCommand::Bold => self.state.editor.toggle_bold(),
             SourceCommand::NumberedList => self.state.editor.toggle_numbered_list(),
@@ -356,6 +356,11 @@ impl WorkspaceView {
         }
         let key = event.keystroke.key.to_lowercase();
         let modifiers = event.keystroke.modifiers;
+        if key == "tab" && !modifiers.control && !modifiers.alt && self.source_composition.is_none() && self.live_table_tab(modifiers.shift) {
+            window.notify_text_selection_changed(&self.focus_handle);
+            cx.notify();
+            return true;
+        }
         let command = if modifiers.secondary(cx) {
             match key.as_str() {
                 "z" => Some(if modifiers.shift {
@@ -428,6 +433,11 @@ impl WorkspaceView {
             modifiers.control
         };
         let revision = self.state.editor.revision;
+        if !by_word && !modifiers.platform && self.live_key(&key, modifiers.shift, window) {
+            self.end_source_drag();
+            self.source_changed(revision, window, cx);
+            return true;
+        }
         match key.as_str() {
             "left" | "right" if by_word => self
                 .state
@@ -521,6 +531,7 @@ impl WorkspaceView {
         position: Point<Pixels>,
         _window: &Window,
     ) -> Option<(usize, usize, usize)> {
+        if self.is_live_markdown() { return self.live_hit(position); }
         if !f32::from(position.x).is_finite() || !f32::from(position.y).is_finite() {
             return None;
         }
@@ -553,6 +564,12 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_live_markdown() && (event.modifiers.platform || event.modifiers.control) {
+            if let Some(url) = self.live_link_at(event.position).filter(|url| url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) {
+                cx.open_url(&url);
+                return;
+            }
+        }
         self.source_mouse_down_from(event, false, window, cx);
     }
 
@@ -856,7 +873,7 @@ impl WorkspaceView {
                             return false;
                         }
                         let velocity = this.source_scroll_velocity();
-                        let scroll = this.editor_scroll_handle.0.borrow().base_handle.clone();
+                        let scroll = if this.is_live_markdown() { this.live_editor.scroll.clone() } else { this.editor_scroll_handle.0.borrow().base_handle.clone() };
                         let old = scroll.offset();
                         let max = scroll.max_offset().y;
                         let next = point(old.x, (old.y - px(velocity)).clamp(-max, px(0.)));
