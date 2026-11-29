@@ -47,7 +47,7 @@
 
 ### Local outline notebooks
 
-The list button opens a native outline workspace with nesting, folding, zoom, branch reordering, tasks, stars, links/backlinks and mirrors within a notebook, search, daily journal nodes, and Markdown/OPML import and export. Notes use a readable `.md` file with a companion `.md.zmark.json` for node identities and metadata; move both files together. See [format, interaction guide and current scope](docs/adr/0044-file-backed-outliner.md).
+Outline notebooks appear alongside Markdown files in the sidebar with a distinct outline icon; click a file to edit it directly. Sidebar file labels hide extensions and metadata companions. Create a notebook from the sidebar “+” or a folder's context menu. The native editor supports nesting, folding, zoom, branch reordering, tasks, stars, links/backlinks and mirrors within a notebook, search, daily journal nodes, and Markdown/OPML import and export. Notes use a readable `.md` file with a companion `.md.zmark.json` for node identities and metadata; move both files together. See [format, interaction guide and current scope](docs/adr/0044-file-backed-outliner.md).
 
 ## Architecture & Tech Stack
 

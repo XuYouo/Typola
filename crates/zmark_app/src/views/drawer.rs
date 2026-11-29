@@ -4,10 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use zmark_core::ast::HeadingItem;
 use zmark_core::i18n::I18nStrings;
+use zmark_core::file_ops::{file_label, is_outline_metadata};
 
 use crate::state::{root_label, DocKey, DrawerTab, FileTreeNode, OpenDoc, WorkspaceRoot};
 use crate::theme::ThemeColors;
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+    IconName, Sizable,
+};
 
 pub use gpui_component::input::InputState as SearchInput;
 
@@ -28,6 +33,7 @@ pub struct DrawerSearchParams {
     pub on_toggle_pin: Option<Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>>,
     /// Context-menu actions on folder rows; the path is the folder.
     pub on_new_file: Option<Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>>,
+    pub on_new_outline: Option<Arc<dyn Fn(Option<&PathBuf>, &mut Window, &mut App)>>,
     pub on_new_folder: Option<Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>>,
     pub reduce_motion: bool,
     pub on_row: Option<Arc<dyn Fn(&DocKey, &MouseDownEvent, bool, &mut Window, &mut App)>>,
@@ -67,7 +73,7 @@ pub fn render_drawer_with_search(
     on_rename_file: Arc<dyn Fn(&PathBuf, &mut Window, &mut App)>,
     on_select_doc: Arc<dyn Fn(&DocKey, bool, &mut Window, &mut App)>,
     on_close_doc: Arc<dyn Fn(&DocKey, &mut Window, &mut App)>,
-    _on_new_draft: Arc<dyn Fn(&mut Window, &mut App)>,
+    on_new_draft: Arc<dyn Fn(&mut Window, &mut App)>,
     on_select_heading: Arc<dyn Fn(usize, &mut Window, &mut App)>,
     on_open_folder: Arc<dyn Fn(&mut Window, &mut App)>,
     on_toggle_drawer: Arc<dyn Fn(&mut Window, &mut App)>,
@@ -77,6 +83,11 @@ pub fn render_drawer_with_search(
     let t2 = on_select_tab.clone();
     let t_folder = on_open_folder.clone();
     let t_toggle = on_toggle_drawer.clone();
+    let new_file = search.on_new_file.clone();
+    let new_outline = search.on_new_outline.clone();
+    let new_directory = search.selected_directory.clone().filter(|p| p.is_dir())
+        .or_else(|| active_key.and_then(DocKey::as_path).and_then(|p| p.parent()).map(|p| p.to_path_buf()))
+        .or_else(|| workspace_roots.iter().find(|r| !r.is_missing).map(|r| r.path.clone()));
 
     let is_macos = cfg!(target_os = "macos");
     let drawer_header_pl = px(crate::views::workspace::adaptive_header_padding(is_macos, is_fullscreen, false));
@@ -282,14 +293,32 @@ pub fn render_drawer_with_search(
                     theme,
                     move |_, window, cx| t2(DrawerTab::Outline, window, cx),
                 )))
-                .child(render_icon_btn(
-                    "drawer_add_folder_btn",
-                    strings.open_file_or_folder,
-                    "icons/folder-plus.svg",
-                    false,
-                    theme,
-                    move |_, window, cx| t_folder(window, cx),
-                ))
+                .child(Button::new("drawer_add_btn")
+                    .icon(IconName::Plus).ghost().small().size(px(28.))
+                    .text_color(theme.text_muted)
+                    .tooltip("新建或打开")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        let new_file = new_file.clone();
+                        let on_new_draft = on_new_draft.clone();
+                        let directory = new_directory.clone();
+                        menu = menu.item(PopupMenuItem::new("新建 Markdown 笔记").on_click(move |_, window, cx| {
+                            if let (Some(callback), Some(dir)) = (&new_file, &directory) {
+                                callback(dir, window, cx);
+                            } else {
+                                on_new_draft(window, cx);
+                            }
+                        }));
+                        if let Some(callback) = &new_outline {
+                            let callback = callback.clone();
+                            let directory = new_directory.clone();
+                            menu = menu.item(PopupMenuItem::new("新建大纲笔记").on_click(move |_, window, cx| {
+                                callback(directory.as_ref(), window, cx);
+                            }));
+                        }
+                        let open = t_folder.clone();
+                        menu.separator().item(PopupMenuItem::new(strings.open_file_or_folder)
+                            .on_click(move |_, window, cx| open(window, cx)))
+                    }))
                 .child(
                     div()
                         .id("drawer_header_drag_area")
@@ -331,12 +360,14 @@ pub fn render_drawer_with_search(
                         .child(crate::views::sidebar_selection::selection_layer(search.selection.clone(), theme.control_selection_bg(), search.reduce_motion));
 
                     // ==========================================
-                    // 1. Draft Item (decentralized: rendered only when an active/open scratch doc exists)
+                    // 1. Drafts (Markdown and outline notebooks share the file list)
                     // ==========================================
-                    if let Some(draft_doc) = open_docs.iter().find(|d| d.key.is_scratch()) {
-                        let draft_title = draft_doc.doc.display_name_with_fallback(strings.untitled_file);
+                    for draft_doc in open_docs.iter().filter(|d| d.key.is_scratch()) {
+                        let full_title = draft_doc.doc.display_name_with_fallback(strings.untitled_file);
+                        let draft_title = file_label(&full_title).to_owned();
+                        let DocKey::Scratch(draft_id) = draft_doc.key else { continue; };
                         let show_draft = search.search_query.is_empty()
-                            || draft_title.to_lowercase().contains(&search.search_query.to_lowercase());
+                            || full_title.to_lowercase().contains(&search.search_query.to_lowercase());
                         if show_draft {
                                 let is_draft_active = active_key == Some(&draft_doc.key);
                                 let d_key = draft_doc.key.clone();
@@ -351,7 +382,7 @@ pub fn render_drawer_with_search(
                                 .gap_1()
                                 .child(
                                     div()
-                                        .id("btn_close_draft")
+                                        .id(("btn_close_draft", draft_id))
                                         .w(px(16.))
                                         .h(px(16.))
                                         .rounded(px(3.))
@@ -371,14 +402,14 @@ pub fn render_drawer_with_search(
                                 );
 
                             let draft_tooltip_text = match &search.new_draft_shortcut_hint {
-                                Some(hint) => format!("{} ({hint})", strings.draft_focus_hint),
-                                None => strings.draft_focus_hint.to_string(),
+                                Some(hint) if draft_doc.doc.outline.is_none() => format!("{full_title}\n{} ({hint})", strings.draft_focus_hint),
+                                _ => format!("{full_title}\n{}", strings.draft_unsaved_hint),
                             };
                             let sel_key = d_key.clone();
                             let row_handler = search.on_row.clone();
                             let mut draft_item = div().relative()
                                 .child(crate::views::sidebar_selection::row_anchor(search.selection.clone(), d_key.clone()))
-                                .id("drawer_draft_item")
+                                .id(("drawer_draft_item", draft_id))
                                 .debug_selector(|| "drawer_draft_item".to_string())
                                 .group("drawer_draft_row")
                                 .w_full()
@@ -421,7 +452,7 @@ pub fn render_drawer_with_search(
                                         .min_w(px(0.))
                                         .child(
                                             svg()
-                                                .path("icons/file.svg")
+                                                .path(note_icon(draft_doc.doc.outline.is_some()))
                                                 .size(px(14.)).flex_shrink_0()
                                                 .text_color(if is_draft_active {
                                                     theme.selection_text()
@@ -681,6 +712,7 @@ pub fn render_drawer_with_search(
                             .iter()
                             .filter_map(|k| match k {
                                 DocKey::Path(p) => {
+                                    if is_outline_metadata(p) { return None; }
                                     if search.hidden_paths.iter().any(|hidden| p.starts_with(hidden)) { return None; }
                                     if !search.search_query.is_empty() {
                                         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -715,11 +747,12 @@ pub fn render_drawer_with_search(
                             for (idx, p) in loose_file_paths.iter().enumerate() {
                                 let target_key = DocKey::Path((*p).clone());
                                 let is_active = active_key == Some(&target_key);
-                                let file_name = p
+                                let file_name = file_label(p
                                     .file_name()
                                     .and_then(|n| n.to_str())
-                                    .unwrap_or(strings.untitled_file)
+                                    .unwrap_or(strings.untitled_file))
                                     .to_string();
+                                let is_outline = open_docs.iter().any(|doc| doc.key == target_key && doc.doc.outline.is_some());
                                 let tooltip_path = p.to_string_lossy().to_string();
                                 let on_select = on_select_doc.clone();
                                 let on_close = on_close_doc.clone();
@@ -769,7 +802,7 @@ pub fn render_drawer_with_search(
                                     .min_w(px(0.))
                                     .child(
                                         svg()
-                                            .path("icons/file.svg")
+                                            .path(note_icon(is_outline))
                                             .size(px(14.)).flex_shrink_0()
                                             .text_color(if is_active {
                                                 theme.selection_text()
@@ -1105,6 +1138,7 @@ fn render_file_tree_nodes(
                 out.push(revealing_children(div().flex().flex_col().gap_0p5().children(children), is_expanded, value, node.path.clone()));
             }
         } else {
+            if is_outline_metadata(&node.path) { continue; }
             if !search_query.is_empty() && !node.name.to_lowercase().contains(&q_lower) {
                 continue;
             }
@@ -1112,8 +1146,8 @@ fn render_file_tree_nodes(
             let target_key = DocKey::Path(p.clone());
             let is_active = active_key == Some(&target_key);
 
-            let file_name = node.name.clone();
-            let tooltip_name = file_name.clone();
+            let file_name = file_label(&node.name).to_owned();
+            let tooltip_name = node.name.clone();
             let on_select = on_select_file.clone();
             let on_rename = on_rename_file.clone();
             let on_close = on_close_doc.clone();
@@ -1219,11 +1253,15 @@ fn render_file_tree_nodes(
             }
             let file_content = div().flex().flex_1().items_start().gap_1().min_w(px(0.)).overflow_hidden()
                 .child(div().size(px(16.)).flex_shrink_0().mt(px(2.)).flex().items_center().justify_center()
-                    .child(svg().path("icons/file.svg").size(px(14.)).flex_shrink_0().text_color(theme.text_muted)))
+                    .child(svg().path(note_icon(node.is_outline)).size(px(14.)).flex_shrink_0().text_color(theme.text_muted)))
                 .child(left_part);
             out.push(path_context_menu(item.child(file_content).child(right_part), node.path.clone(), params, theme, strings).into_any_element());
         }
     }
+}
+
+fn note_icon(is_outline: bool) -> &'static str {
+    if is_outline { "icons/outline-note.svg" } else { "icons/file.svg" }
 }
 
 struct DrawerTooltipView {
@@ -1337,6 +1375,7 @@ fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElemen
     let danger = theme.destructive_text();
     let is_dir = path.is_dir();
     let new_file = params.on_new_file.clone().filter(|_| is_dir);
+    let new_outline = params.on_new_outline.clone().filter(|_| is_dir);
     let new_folder = params.on_new_folder.clone().filter(|_| is_dir);
     element.context_menu(move |mut menu, _, _| {
         if let Some(callback) = &new_file {
@@ -1349,7 +1388,12 @@ fn path_context_menu<E: InteractiveElement + ParentElement + Styled + IntoElemen
             menu = menu.item(PopupMenuItem::new(strings.new_folder)
                 .on_click(move |_,window,cx| callback(&path,window,cx)));
         }
-        if new_file.is_some() || new_folder.is_some() {
+        if let Some(callback) = &new_outline {
+            let callback = callback.clone(); let path = path.clone();
+            menu = menu.item(PopupMenuItem::new("新建大纲笔记")
+                .on_click(move |_,window,cx| callback(Some(&path),window,cx)));
+        }
+        if new_file.is_some() || new_outline.is_some() || new_folder.is_some() {
             menu = menu.separator();
         }
         if let Some(callback) = &pin {

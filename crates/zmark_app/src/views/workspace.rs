@@ -3892,9 +3892,6 @@ impl WorkspaceView {
                                     ))
                                 },
                             )
-                            .child(render_icon_button("btn_outliner", "新建大纲笔记 / 将当前 Markdown 导入副本", false, theme,
-                                svg().path("icons/list.svg").size(px(16.)).text_color(theme.text_muted),
-                                cx.listener(|this,_,window,cx|this.create_outline(this.state.doc().outline.is_none(),window,cx))))
                             .child(render_animated_icon_button(
                                 "btn_find", tip_find, theme,
                                 svg().path("icons/search.svg").size(px(16.)).text_color(theme.text_muted),
@@ -5080,6 +5077,12 @@ impl Render for WorkspaceView {
                                         });
                                     });
                                     let new_folder_view = cx.entity().clone();
+                                    let new_outline_view = cx.entity().clone();
+                                    let on_new_outline = Arc::new(move |dir: Option<&PathBuf>, window: &mut Window, cx: &mut App| {
+                                        new_outline_view.update(cx, |this, cx| {
+                                            this.create_outline(dir.map(|p| p.as_path()), window, cx);
+                                        });
+                                    });
                                     let on_new_folder = Arc::new(move |dir: &PathBuf, window: &mut Window, cx: &mut App| {
                                         new_folder_view.update(cx, |this, cx| {
                                             let name = this.state.strings.untitled_folder;
@@ -5115,6 +5118,7 @@ impl Render for WorkspaceView {
                                         pinned_paths: self.state.preferences.sidebar_pinned_paths.clone(),
                                         on_toggle_pin: Some(on_toggle_pin),
                                         on_new_file: Some(on_new_file),
+                                        on_new_outline: Some(on_new_outline),
                                         on_new_folder: Some(on_new_folder),
                                         reduce_motion,
                                         on_row: Some(on_row),

@@ -52,17 +52,30 @@ impl Render for DraggedNode {
 impl WorkspaceView {
     pub(super) fn create_outline(
         &mut self,
-        import_current: bool,
+        directory: Option<&std::path::Path>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let outline = if import_current && self.state.active.is_some() {
-            Outline::import_markdown(&self.state.editor.to_text())
+        if let Some(directory) = directory {
+            if let Err(error) = self.state.create_outline_in_dir(directory) {
+                self.error_banner = Some(format!("新建大纲笔记失败：{error}"));
+                cx.notify();
+                return;
+            }
         } else {
-            Outline::new()
-        };
+            self.state.new_outline("大纲笔记.md", Outline::new());
+        }
         self.find.open = false;
-        self.state.new_outline("大纲笔记.md", outline);
+        self.state.clear_search();
+        if let Some(input) = &self.search_input {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        // Clearing a search restores the previous folder expansion state.
+        if let Some(path) = self.state.doc().path.clone() {
+            self.restore_sidebar_path(&path, cx);
+            self.state.expand_to_file(&path);
+        }
+        self.state.set_drawer_tab(crate::state::DrawerTab::Files);
         self.on_document_swapped(Some(window), cx);
         cx.notify();
     }
