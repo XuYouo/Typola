@@ -20,6 +20,7 @@ pub struct SourceComposition {
     pub selected: Range<usize>,
     pub display: Arc<Vec<String>>,
     pub cursor: (usize, usize),
+    revision: usize,
     awaiting_layout: bool,
 }
 
@@ -231,6 +232,8 @@ impl WorkspaceView {
     pub fn cancel_source_composition(&mut self) {
         if self.source_composition.take().is_some() {
             self.cached_visual_rev = usize::MAX;
+            // Commit/cancel can arrive before a preedit frame has even painted.
+            self.live_editor.reset_caret();
         }
     }
 
@@ -1295,14 +1298,7 @@ impl EntityInputHandler for WorkspaceView {
         if replacement.len() > 8 * 1024 * 1024 {
             return;
         }
-        let original = self.state.editor.to_text();
         let active = ranges.last().unwrap().clone();
-        let (Some(a), Some(b)) = (
-            byte_for_char(&original, active.start),
-            byte_for_char(&original, active.end),
-        ) else {
-            return;
-        };
         let length = text.encode_utf16().count();
         let selected = selected.unwrap_or(length..length);
         if selected.start > selected.end
@@ -1315,9 +1311,36 @@ impl EntityInputHandler for WorkspaceView {
         let Some(cursor_char) = utf16_to_char(replacement.chars(), selected.end) else {
             return;
         };
-        let mut display = original;
-        display.replace_range(a..b, &replacement);
-        let display = Arc::new(display.split('\n').map(str::to_owned).collect::<Vec<_>>());
+        let revision = self.state.editor.revision;
+        let previous = self
+            .source_composition
+            .as_mut()
+            .filter(|previous| previous.active == active && previous.revision == revision);
+        let display = match previous {
+            Some(previous) if previous.text == replacement => previous.display.clone(),
+            Some(previous) if !previous.text.contains('\n') && !replacement.contains('\n') => {
+                // The prefix before the mark is identical in both buffers. Change
+                // just the marked bytes and reuse the rest of the displayed lines.
+                let (line, col) = self.state.editor.position_for_offset(active.start);
+                let Some(start) = byte_for_char(&previous.display[line], col) else {
+                    return;
+                };
+                Arc::make_mut(&mut previous.display)[line]
+                    .replace_range(start..start + previous.text.len(), &replacement);
+                previous.display.clone()
+            }
+            _ => {
+                let mut text = self.state.editor.to_text();
+                let (Some(a), Some(b)) = (
+                    byte_for_char(&text, active.start),
+                    byte_for_char(&text, active.end),
+                ) else {
+                    return;
+                };
+                text.replace_range(a..b, &replacement);
+                Arc::new(text.split('\n').map(str::to_owned).collect())
+            }
+        };
         let cursor = position_in_lines(&display, active.start + cursor_char);
         self.source_composition = Some(SourceComposition {
             ranges,
@@ -1326,6 +1349,7 @@ impl EntityInputHandler for WorkspaceView {
             selected,
             display,
             cursor,
+            revision,
             awaiting_layout: true,
         });
         self.cached_visual_rev = usize::MAX;
