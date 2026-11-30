@@ -315,11 +315,18 @@ pub fn spans_to_code_tokens(
     }
 
     let mut tokens = Vec::with_capacity(spans.len());
+    let mut cursor = 0;
     for span in spans {
-        let start = span.range.start.min(line.len());
+        let start = span.range.start.clamp(cursor, line.len());
         let end = span.range.end.min(line.len());
-        if start >= end {
+        if start >= end || !line.is_char_boundary(start) || !line.is_char_boundary(end) {
             continue;
+        }
+        if cursor < start {
+            tokens.push(MarkdownToken {
+                text: line[cursor..start].to_owned(),
+                kind: MarkdownTokenKind::CodeText,
+            });
         }
         let text = line[start..end].to_string();
         let kind = match span.role {
@@ -332,11 +339,12 @@ pub fn spans_to_code_tokens(
             zmark_core::syntax::SyntaxRole::Comment => MarkdownTokenKind::Comment,
         };
         tokens.push(MarkdownToken { text, kind });
+        cursor = end;
     }
 
-    if tokens.is_empty() {
+    if cursor < line.len() {
         tokens.push(MarkdownToken {
-            text: line.to_string(),
+            text: line[cursor..].to_owned(),
             kind: MarkdownTokenKind::CodeText,
         });
     }

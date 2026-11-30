@@ -925,8 +925,8 @@ pub fn render_editor_pane(
                             let start = range.start.max(row_offset);
                             let end = range.end.min(row_offset + sub_len);
                             if start > end || (start == end && !range.is_empty()) { return None; }
-                            let x0 = positions[start - row_offset];
-                            let x1 = positions[end - row_offset];
+                            let x0 = *positions.get(start - row_offset)?;
+                            let x1 = *positions.get(end - row_offset)?;
                             Some(div().debug_selector(move || format!("source_selection_{vis_idx}_{start}_{end}"))
                                 .absolute().top_0().left(px(x0)).w(px((x1 - x0).max(2.))).h(px(row_h))
                                 .bg(list_theme.selection_bg()).into_any_element())
@@ -960,8 +960,8 @@ pub fn render_editor_pane(
                                 let start = range.start.max(row_offset);
                                 let end = range.end.min(row_offset + sub_len);
                                 if start >= end { return None; }
-                                let x0 = positions[start - row_offset];
-                                let x1 = positions[end - row_offset];
+                                let x0 = *positions.get(start - row_offset)?;
+                                let x1 = *positions.get(end - row_offset)?;
                                 Some(div().debug_selector(move || format!("source_marked_{vis_idx}_{start}_{end}"))
                                     .absolute().bottom_0().left(px(x0.min(x1))).w(px((x1 - x0).abs().max(1.))).h(px(1.))
                                     .bg(list_theme.text_primary).into_any_element())

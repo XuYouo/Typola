@@ -9,11 +9,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Cursor, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 
@@ -52,11 +53,60 @@ pub struct Inverse {
 struct State {
     current: Document,
     previous: Option<(u64, Document)>,
+    // The embedded pane and browser tabs can finish painting at different times.
+    visible: HashMap<String, (u64, Document, Instant)>,
     version: u64,
     file_stamp: Option<(SystemTime, u64)>,
     pending_stamp: Option<(SystemTime, u64)>,
     jump: Option<(u64, PdfLocation, bool)>,
     sequence: u64,
+}
+
+impl State {
+    fn document(&self, revision: u64) -> Option<&Document> {
+        if revision == self.version {
+            Some(&self.current)
+        } else {
+            self.previous
+                .as_ref()
+                .and_then(|(v, doc)| (*v == revision).then_some(doc))
+                .or_else(|| {
+                    self.visible
+                        .values()
+                        .find_map(|(v, doc, _)| (*v == revision).then_some(doc))
+                })
+        }
+    }
+
+    fn note_visible(&mut self, query: &str) {
+        self.visible
+            .retain(|_, (_, _, seen)| seen.elapsed() < Duration::from_secs(120));
+        let Some((client, version)) = query.split_once('&') else {
+            return;
+        };
+        let Some(client) = client
+            .strip_prefix("reader=")
+            .filter(|id| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+        else {
+            return;
+        };
+        let Some(version) = version
+            .strip_prefix("visible=")
+            .and_then(|v| v.parse().ok())
+        else {
+            return;
+        };
+        if let Some((previous, _, seen)) = self.visible.get_mut(client) {
+            if *previous == version {
+                *seen = Instant::now();
+                return;
+            }
+        }
+        if let Some(doc @ Document::Compiled(_)) = self.document(version).cloned() {
+            self.visible
+                .insert(client.to_owned(), (version, doc, Instant::now()));
+        }
+    }
 }
 
 pub struct ReaderServer {
@@ -93,12 +143,13 @@ impl ReaderServer {
             .map_err(|_| io::Error::other("Cannot start private PDF viewer"))?;
         let prefix = format!("/{}/", hex::encode(nonce));
         let authority = server.server_addr().to_string();
-        let url = format!("http://{authority}{prefix}web/viewer.html?file=");
+        let url = format!("http://{authority}{prefix}web/reader.html");
         let state = Arc::new(Mutex::new(State {
             file_stamp: stamp(&document),
             pending_stamp: None,
             current: document,
             previous: None,
+            visible: HashMap::new(),
             version: 1,
             jump: None,
             sequence: 0,
@@ -202,8 +253,8 @@ fn handle(
             return req.respond(Response::empty(400));
         };
         let state = shared.lock().unwrap();
-        if let Document::Compiled(pdf) = &state.current {
-            if hit.version == state.version && hit.page > 0 && pdf.has_sync {
+        if let Some(Document::Compiled(pdf)) = state.document(hit.version) {
+            if hit.page > 0 && pdf.has_sync {
                 let _ = tx.unbounded_send(Inverse {
                     pdf: pdf.clone(),
                     position: PdfLocation {
@@ -223,6 +274,9 @@ fn handle(
     }
     if route == "state" {
         let mut s = shared.lock().unwrap();
+        if let Some((_, query)) = req.url().split_once('?') {
+            s.note_visible(query);
+        }
         let current = stamp(&s.current);
         if current.is_some() && s.file_stamp != current {
             // External compilers may truncate and rewrite a PDF in place.
@@ -259,14 +313,7 @@ fn handle(
             .strip_prefix("document/")
             .and_then(|s| s.strip_suffix(".pdf"))
             .and_then(|s| s.parse::<u64>().ok());
-        let document = if revision == Some(state.version) {
-            Some(&state.current)
-        } else {
-            state
-                .previous
-                .as_ref()
-                .and_then(|(v, doc)| (Some(*v) == revision).then_some(doc))
-        };
+        let document = revision.and_then(|v| state.document(v));
         let Some(document) = document else {
             return req.respond(Response::empty(404));
         };
@@ -280,6 +327,11 @@ fn handle(
     let mut archive = assets().clone();
     let mut data = Vec::new();
     match route.as_str() {
+        "web/reader.html" => {
+            data.extend_from_slice(include_bytes!("../../resources/pdfjs/reader.html"))
+        }
+        "web/live.js" => data.extend_from_slice(include_bytes!("../../resources/pdfjs/live.js")),
+        "web/live.css" => data.extend_from_slice(include_bytes!("../../resources/pdfjs/live.css")),
         "web/zmark.js" => data.extend_from_slice(include_bytes!("../../resources/pdfjs/reader.js")),
         "web/zmark.css" => {
             data.extend_from_slice(include_bytes!("../../resources/pdfjs/reader.css"))

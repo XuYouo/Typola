@@ -164,7 +164,6 @@ impl WorkspaceView {
         if self.latex.build.is_some() || self.latex.revision == Some(revision) {
             return;
         }
-        self.latex.error = None;
         let path = self.state.doc().path.clone().unwrap();
         let compiler = self.latex.compiler.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -225,6 +224,7 @@ impl WorkspaceView {
                 let current = this.state.editor.revision == revision;
                 match compiled {
                     Ok(pdf) => {
+                        this.latex.error = None;
                         this.latex.main = Some(pdf.main.clone());
                         let pdf = Arc::new(pdf);
                         this.latex.pdf = Some(pdf.clone());
@@ -345,7 +345,7 @@ impl WorkspaceView {
                 .latex
                 .pdf
                 .as_ref()
-                .is_some_and(|p| Arc::ptr_eq(p, &pdf))
+                .is_some_and(|p| p.main == pdf.main)
         {
             return;
         }
@@ -366,7 +366,7 @@ impl WorkspaceView {
                         .latex
                         .pdf
                         .as_ref()
-                        .is_some_and(|p| Arc::ptr_eq(p, &pdf))
+                        .is_some_and(|p| p.main == pdf.main)
                 {
                     return;
                 }

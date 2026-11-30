@@ -15,11 +15,3 @@
   background: #ec633b;
   box-shadow: 0 0 0 3px #ec633b44;
 }
-
-.zmark-reader-error {
-  margin: 1em;
-  padding: 0.75em;
-  font: menu;
-  color: CanvasText;
-  background: Canvas;
-}

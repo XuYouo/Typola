@@ -35,6 +35,7 @@ impl Reader {
         let (tx, rx) = mpsc::unbounded();
         let server = ReaderServer::start(doc, tx)?;
         let url = server.url.clone();
+        let viewer_url = format!("{}/viewer.html?file=", url.rsplit_once('/').unwrap().0);
         let focused = Rc::new(Cell::new(false));
         let web_focus = focused.clone();
         let (actions, mut events) = mpsc::unbounded();
@@ -70,7 +71,8 @@ impl Reader {
                 }
             })
             .with_navigation_handler(move |target| {
-                target == "about:blank" || target.split('#').next() == Some(url.as_str())
+                let page = target.split('#').next().unwrap_or_default();
+                page == "about:blank" || page == url || page == viewer_url
             })
             .with_new_window_req_handler(move |url, _| {
                 if url.starts_with("https://")
@@ -125,7 +127,7 @@ impl Reader {
         self.evaluate("window.zmarkCopySelection?.()", cx);
     }
     pub fn find(&self, cx: &App) {
-        self.evaluate("window.PDFViewerApplication?.findBar?.open()", cx);
+        self.evaluate("window.zmarkFind?.()", cx);
     }
     pub fn focus_editor(&self, cx: &App) {
         self.focused.set(false);
