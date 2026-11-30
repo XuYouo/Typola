@@ -75,6 +75,7 @@ struct CaretPresentation {
     viewport: Option<Bounds<Pixels>>,
     identity: (usize, usize, usize),
     reduced: bool,
+    composing: bool,
     color: Hsla,
     focus: Option<FocusHandle>,
 }
@@ -105,9 +106,7 @@ impl Render for LiveCaretView {
                                 paint_caret(
                                     &mut animation.lock().unwrap(),
                                     target,
-                                    state.identity,
-                                    state.reduced,
-                                    state.color,
+                                    &state,
                                     window,
                                 );
                             },
@@ -143,12 +142,36 @@ impl Render for LiveWorkspaceRoot {
     }
 }
 
+/// Rows where the displayed preedit can differ from the committed buffer.
+#[derive(Clone, Copy, Default)]
+enum Preedit {
+    #[default]
+    Inactive,
+    SingleLine(usize),
+    Multiline,
+}
+
+impl Preedit {
+    /// A canceled or replaced preedit can change its old row as well as its new one.
+    fn single_changed_line(self, previous: Self, mut edit: Option<usize>) -> Option<usize> {
+        for overlay in [previous, self] {
+            match overlay {
+                Self::Inactive => {}
+                Self::SingleLine(row) if edit.is_none_or(|line| line == row) => edit = Some(row),
+                _ => return None,
+            }
+        }
+        edit
+    }
+}
+
 #[derive(Default)]
 pub(super) struct LiveEditor {
     pub scroll: ScrollHandle,
     source: Option<std::sync::Weak<Vec<String>>>,
     document: Option<DocKey>,
     revision: usize,
+    preedit: Preedit,
     chunks: Vec<Chunk>,
     lines: Vec<Arc<LiveLine>>,
     layouts: HashMap<usize, Arc<Layout>>,
@@ -178,6 +201,10 @@ fn line_id(line: &Arc<LiveLine>) -> usize {
 }
 
 impl LiveEditor {
+    pub(super) fn reset_caret(&mut self) {
+        *self.caret.lock().unwrap() = Caret::default();
+    }
+
     fn update(
         &mut self,
         source: Arc<Vec<String>>,
@@ -203,7 +230,7 @@ impl LiveEditor {
             self.document = document;
             self.source = None;
             self.last_cursor = None;
-            *self.caret.lock().unwrap() = Caret::default();
+            self.reset_caret();
         }
         let key = format!(
             "{}:{}:{}:{theme:?}",
@@ -815,6 +842,7 @@ impl WorkspaceView {
                     visual.focus = Some(focus);
                     visual.identity = (identity, input.cursor(), revision);
                     visual.reduced = reduced;
+                    visual.composing = false;
                     visual.color = color;
                     if !input.selected_range().is_empty() {
                         return;
@@ -1269,17 +1297,29 @@ impl WorkspaceView {
             .max(80.);
         let left = ((pane_width - width) * 0.5).max(16.);
         let display = self.source_display_lines();
+        let revision = self.state.editor.revision;
+        let buffer_edit = self
+            .state
+            .editor
+            .single_line_edit_since(self.live_editor.revision);
+        let preedit = match &self.source_composition {
+            None => Preedit::Inactive,
+            Some(c) if display.len() == self.state.editor.lines.len() && !c.text.contains('\n') => {
+                Preedit::SingleLine(c.cursor.0)
+            }
+            Some(_) => Preedit::Multiline,
+        };
+        let edited_line = if revision == self.live_editor.revision || buffer_edit.is_some() {
+            preedit.single_changed_line(self.live_editor.preedit, buffer_edit)
+        } else {
+            None
+        };
+        self.live_editor.preedit = preedit;
         self.live_editor.update(
             display,
             self.state.active.clone(),
-            self.state.editor.revision,
-            if self.source_composition.is_none() {
-                self.state
-                    .editor
-                    .single_line_edit_since(self.live_editor.revision)
-            } else {
-                None
-            },
+            revision,
+            edited_line,
             width,
             font_size,
             line_height,
@@ -1900,6 +1940,7 @@ impl WorkspaceView {
                         visual.viewport = Some(bounds);
                         visual.identity = identity;
                         visual.reduced = reduce_motion;
+                        visual.composing = !matches!(preedit, Preedit::Inactive);
                         visual.color = theme.text_primary;
                         visual.focus = Some(focus.clone());
                         if accepts
@@ -1966,11 +2007,16 @@ fn geometry_x(layout: &Layout, sub: usize) -> f32 {
 fn paint_caret(
     caret: &mut Caret,
     target: Bounds<Pixels>,
-    identity: (usize, usize, usize),
-    reduced: bool,
-    color: Hsla,
+    state: &CaretPresentation,
     window: &mut Window,
 ) {
+    if state.composing {
+        // Marked text and its insertion point share the same frame and position.
+        window.paint_quad(fill(target, state.color));
+        return;
+    }
+    let identity = state.identity;
+    let reduced = state.reduced;
     let now = Instant::now();
     if caret.identity != Some(identity) {
         caret.activity = Some(now);
@@ -2006,7 +2052,7 @@ fn paint_caret(
     } else {
         0.55 + 0.45 * ((age - 0.4) * std::f32::consts::PI).cos()
     };
-    window.paint_quad(fill(actual, color.opacity(opacity)));
+    window.paint_quad(fill(actual, state.color.opacity(opacity)));
     if !reduced {
         window.request_animation_frame();
     }
