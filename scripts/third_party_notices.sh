@@ -14,6 +14,7 @@ fi
 mkdir -p "$OUT"
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/crates/zmark_app/assets/icons/LICENSE-LUCIDE" "$OUT/"
 cp "$ROOT/packaging/licenses/LICENSE-KATEX-FONTS" "$OUT/"
+cp "$ROOT/crates/zmark_app/resources/mathjax/NOTICE" "$OUT/LICENSE-MATHJAX"
 cp "$ROOT/crates/zmark_app/resources/pdfjs/LICENSE" "$OUT/LICENSE-PDFJS"
 cp "$ROOT/crates/zmark_app/resources/tex/LICENSE-grammars" "$OUT/LICENSE-TEX-GRAMMARS"
 cp "$ROOT/crates/zmark_app/resources/tex/LICENSE-theme" "$OUT/LICENSE-VSCODE-THEME"

@@ -1,5 +1,6 @@
 //! Native live Markdown: cached source projections, lazily shaped visible lines,
 //! and one input handler/undo stack shared with the existing editor engine.
+mod math;
 mod typography;
 use super::{SourceRow, WorkspaceView};
 use crate::{
@@ -33,10 +34,21 @@ struct Row {
 
 #[derive(Clone)]
 struct Layout {
+    formulas: math::FormulaUses,
+    preview: Option<EquationPreview>,
     revealed_math: Option<usize>,
     delimiters: Vec<(usize, char)>,
     editing_rule: bool,
     rows: Vec<Row>,
+    height: f32,
+}
+
+#[derive(Clone)]
+struct EquationPreview {
+    shaped: Arc<RichRow>,
+    x: f32,
+    y: f32,
+    width: f32,
     height: f32,
 }
 
@@ -140,6 +152,8 @@ pub(super) struct LiveEditor {
     chunks: Vec<Chunk>,
     lines: Vec<Arc<LiveLine>>,
     layouts: HashMap<usize, Arc<Layout>>,
+    formulas: math::FormulaCache,
+    formula_task: Option<Task<()>>,
     tops: Vec<f32>,
     offsets: Vec<usize>,
     heights: Vec<f32>,
@@ -361,7 +375,8 @@ impl LiveEditor {
                 .edit_cursor
                 .is_some_and(|(row, col)| row == index && (1..line.len).contains(&col));
         if let Some(layout) = self.layouts.get(&id).filter(|l| {
-            l.revealed_math == revealed
+            l.formulas.pending.iter().all(|r| r.result.get().is_none())
+                && l.revealed_math == revealed
                 && l.editing_rule == editing_rule
                 && l.delimiters == delimiters
         }) {
@@ -369,7 +384,17 @@ impl LiveEditor {
             self.heights[index] = layout.height;
             return layout.clone();
         }
-        let active = line.with_delimiters(&delimiters);
+        let mut active = line.with_delimiters(&delimiters);
+        if let Some(span) = revealed.map(|i| &line.math[i]) {
+            for g in &mut active.to_mut().glyphs {
+                if span.source.contains(&g.source.start) {
+                    g.style.code = true;
+                    if g.text == "$" {
+                        g.style.syntax = Some(zmark_core::syntax::SyntaxRole::Comment);
+                    }
+                }
+            }
+        }
         let layout = Arc::new(layout_line(
             &active,
             width,
@@ -379,6 +404,7 @@ impl LiveEditor {
             revealed,
             delimiters,
             editing_rule,
+            &mut self.formulas,
             window,
         ));
         self.tops_dirty |= self.heights[index] != layout.height;
@@ -545,6 +571,7 @@ fn layout_line(
     revealed_math: Option<usize>,
     delimiters: Vec<(usize, char)>,
     editing_rule: bool,
+    formulas: &mut math::FormulaCache,
     window: &Window,
 ) -> Layout {
     let font_size = font * heading_scale(line.kind);
@@ -576,10 +603,18 @@ fn layout_line(
     };
     let cell_width = (width - inset) / cells.len() as f32;
     let available = (cell_width - if table { 20. } else { 8. }).max(20.);
+    let mut uses = math::FormulaUses::default();
     let atoms = if line.kind == LineKind::Rule && !editing_rule {
         Vec::new()
     } else {
-        typography::atoms(line, revealed_math, font_size, available)
+        typography::atoms(
+            line,
+            revealed_math,
+            font_size,
+            available,
+            formulas,
+            &mut uses,
+        )
     };
     let mut rows = Vec::new();
     let mut max_height = row_height;
@@ -587,33 +622,16 @@ fn layout_line(
         let tail = &atoms[atoms.partition_point(|a| a.source().start < source.start)..];
         let glyphs = &tail[..tail.partition_point(|a| a.source().end <= source.end)];
         let measured = RichRow::shape(glyphs, line.kind, font_size, theme, window);
+        // Short rows need only explicit breaks around block formulas and <br>.
+        let breaks = if measured.width() > available {
+            typography::WrapPoints::new(glyphs)
+        } else {
+            typography::WrapPoints::default()
+        };
         let mut start = 0;
         let mut y = 0.;
         loop {
-            let mut end = start;
-            let mut last_break = None;
-            while end < glyphs.len() {
-                if glyphs[end].display_math() {
-                    if end == start {
-                        end += 1;
-                    }
-                    break;
-                }
-                if glyphs[end].is_newline() {
-                    end += 1;
-                    break;
-                }
-                if end > start
-                    && measured.positions[end + 1] - measured.positions[start] > available
-                {
-                    end = last_break.unwrap_or(end);
-                    break;
-                }
-                end += 1;
-                if glyphs[end - 1].is_space() {
-                    last_break = Some(end);
-                }
-            }
+            let end = breaks.row_end(glyphs, &measured.positions, start, available);
             let slice = &glyphs[start..end];
             let shaped = if start == 0 && end == glyphs.len() {
                 measured.clone()
@@ -701,13 +719,43 @@ fn layout_line(
         }
         height = 28.;
     }
+    // Attach a single preview to the closing source row. It has no source
+    // positions, so navigation, selection and IME stay in the actual TeX.
+    let preview = revealed_math
+        .map(|i| &line.math[i])
+        .filter(|s| s.lines_after == 0 && !s.tex.trim().is_empty())
+        .and_then(|span| {
+            let cell = cells
+                .iter()
+                .position(|c| c.contains(&span.source.start))
+                .unwrap_or(0);
+            let atom = typography::equation(span, font_size, available, formulas, &mut uses)?;
+            let preview_theme = ThemeColors {
+                bg: theme.code_bg,
+                ..theme.clone()
+            };
+            let shaped = RichRow::shape(&[atom], line.kind, font_size, &preview_theme, window);
+            let preview_height = row_height.max(shaped.ascent + shaped.descent) + font_size * 0.65;
+            let preview = EquationPreview {
+                shaped,
+                x: inset + cell as f32 * cell_width,
+                y: height,
+                width: cell_width,
+                height: preview_height,
+            };
+            height += preview_height;
+            Some(preview)
+        });
     // Reserve image height before the asynchronous decode. It stays stable as the
     // image arrives, so text below it doesn't jump while typing or scrolling.
     height += (line.images.len()
         + usize::from(line.diagram.is_some())
         + usize::from(line.kind == LineKind::Toc)) as f32
         * 240.;
+    uses.finish();
     Layout {
+        formulas: uses,
+        preview,
         rows,
         height,
         revealed_math,
@@ -872,14 +920,13 @@ impl WorkspaceView {
         };
         let (line, start) = self.state.editor.position_for_offset(a);
         let (end_line, end) = self.state.editor.position_for_offset(b);
-        if line != end_line
-            || self
-                .live_line(line)
-                .is_none_or(|l| matches!(l.kind, LineKind::Code | LineKind::Fence))
-        {
+        let Some(projected) = self.live_line(line) else {
+            return false;
+        };
+        if line != end_line || matches!(projected.kind, LineKind::Code | LineKind::Fence) {
             return false;
         }
-        let range = empty_inline_range(&self.state.editor.lines[line], start..end);
+        let range = projected.deletion_range(start..end);
         let base = a - start;
         let _ = self
             .state
@@ -1105,10 +1152,7 @@ impl WorkspaceView {
                 };
                 if let Some(glyph) = glyph {
                     let offset = self.state.editor.offset_for_position((line, 0));
-                    let mut range = glyph.source.clone();
-                    if !matches!(projected.kind, LineKind::Code | LineKind::Fence) {
-                        range = empty_inline_range(&self.state.editor.lines[line], range);
-                    }
+                    let range = projected.deletion_range(glyph.source.clone());
                     let _ = self.state.editor.replace_ranges(
                         &[offset + range.start..offset + range.end],
                         &[String::new()],
@@ -1379,6 +1423,7 @@ impl WorkspaceView {
         let marked = self.source_marked_range();
         let view = cx.entity().clone();
         let mut elements = Vec::new();
+        let mut requests: Vec<Arc<math::Request>> = Vec::new();
         for index in first..last {
             let layout = self.live_editor.ensure_layout(
                 index,
@@ -1388,6 +1433,16 @@ impl WorkspaceView {
                 &theme,
                 window,
             );
+            if self.live_editor.formula_task.is_none() && requests.len() < 4 {
+                for r in &layout.formulas.pending {
+                    if !requests.iter().any(|existing| Arc::ptr_eq(existing, r)) {
+                        requests.push(r.clone());
+                        if requests.len() == 4 {
+                            break;
+                        }
+                    }
+                }
+            }
             let line = self.live_editor.lines[index].clone();
             let top = self.live_editor.tops[index];
             let offset = self.live_editor.offsets[index];
@@ -1555,8 +1610,7 @@ impl WorkspaceView {
                                 ));
                             }
                         }
-                        row.shaped
-                            .paint(bounds.origin, row.height, &paint_theme, window, cx);
+                        row.shaped.paint(bounds.origin, row.height, window, cx);
                         if let Some(mark) = &marked {
                             let a = mark.start.max(base);
                             let b = mark.end.min(base + source_len);
@@ -1586,6 +1640,42 @@ impl WorkspaceView {
                 .w(px(layout.rows[sub].width))
                 .h(px(layout.rows[sub].height));
                 block = block.child(paint);
+            }
+            if let Some(preview) = &layout.preview {
+                let preview = preview.clone();
+                block = block.child(
+                    div()
+                        .absolute()
+                        .left(px(preview.x))
+                        .top(px(preview.y))
+                        .w(px(preview.width))
+                        .h(px(preview.height))
+                        .rounded(px(4.))
+                        .bg(theme.code_bg)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    let left = ((f32::from(bounds.size.width)
+                                        - preview.shaped.width())
+                                        * 0.5)
+                                        .max(0.);
+                                    let origin = bounds.origin + point(px(left), px(0.));
+                                    preview.shaped.paint_background(
+                                        origin,
+                                        preview.height,
+                                        window,
+                                        cx,
+                                    );
+                                    preview.shaped.paint(origin, preview.height, window, cx);
+                                },
+                            )
+                            .size_full(),
+                        ),
+                );
             }
             for (image_index, url) in line.images.iter().enumerate() {
                 let state = self.local_images.lock().unwrap().request(url);
@@ -1730,6 +1820,16 @@ impl WorkspaceView {
             }
             elements.push(block.into_any_element());
         }
+        if !requests.is_empty() {
+            let finished = self.live_editor.formulas.submit(requests);
+            self.live_editor.formula_task = Some(cx.spawn(async move |this, cx| {
+                let _ = finished.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.live_editor.formula_task = None;
+                    cx.notify();
+                });
+            }));
+        }
         self.live_editor.rebuild_tops();
         let total = self.live_editor.tops.last().copied().unwrap_or(PAGE_TOP) + PAGE_BOTTOM;
         let presentation = self.live_editor.presentation.clone();
@@ -1856,30 +1956,6 @@ impl WorkspaceView {
                 .size_full(),
             )
             .into_any_element()
-    }
-}
-
-fn empty_inline_range(raw: &str, mut range: Range<usize>) -> Range<usize> {
-    let chars: Vec<char> = raw.chars().collect();
-    // Removing the last visible character also removes its now-empty wrapper in
-    // the same undo transaction (e.g. **a** -> empty, not a Markdown rule).
-    loop {
-        let mut expanded = false;
-        for marker in ["**", "__", "~~", "`", "*", "_"] {
-            let m: Vec<char> = marker.chars().collect();
-            if range.start >= m.len()
-                && range.end + m.len() <= chars.len()
-                && chars[range.start - m.len()..range.start] == m
-                && chars[range.end..range.end + m.len()] == m
-            {
-                range = range.start - m.len()..range.end + m.len();
-                expanded = true;
-                break;
-            }
-        }
-        if !expanded {
-            return range;
-        }
     }
 }
 

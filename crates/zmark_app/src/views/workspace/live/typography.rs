@@ -1,73 +1,10 @@
 //! Inline layout for the editable canvas. Text and formulas use the same
 //! advances for wrapping, painting, selection and IME geometry.
+use super::math::{Formula, FormulaCache, FormulaUses};
 use gpui::*;
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    hash::{Hash, Hasher},
-    ops::Range,
-    sync::Arc,
-};
+use std::{ops::Range, sync::Arc};
+use unicode_segmentation::UnicodeSegmentation;
 use zmark_core::live::{Glyph, InlineStyle, LineKind, LiveLine, MathSpan, Script};
-
-pub(super) struct Formula {
-    svg: String,
-    key: SharedString,
-    width: f32,
-    ascent: f32,
-    descent: f32,
-}
-
-type FormulaEntry = (Arc<str>, bool, Option<Arc<Formula>>);
-thread_local! {
-    static FORMULAS: RefCell<VecDeque<FormulaEntry>> = const { RefCell::new(VecDeque::new()) };
-}
-
-impl Formula {
-    fn load(span: &MathSpan) -> Option<Arc<Self>> {
-        // Incomplete or excessively large input stays directly editable as TeX.
-        if span.tex.len() > 4096 {
-            return None;
-        }
-        FORMULAS.with_borrow_mut(|cache| {
-            if let Some(i) = cache
-                .iter()
-                .position(|(tex, display, _)| *display == span.display && *tex == span.tex)
-            {
-                let entry = cache.remove(i).unwrap();
-                let picture = entry.2.clone();
-                cache.push_front(entry);
-                return picture;
-            }
-            let picture = Self::typeset(span).map(Arc::new);
-            cache.truncate(31);
-            cache.push_front((span.tex.clone(), span.display, picture.clone()));
-            picture
-        })
-    }
-
-    fn typeset(span: &MathSpan) -> Option<Self> {
-        let p = leaf_math::typeset(&span.tex, span.display, 16., [0, 0, 0, 255]).ok()?;
-        if p.svg.len() > 512 * 1024
-            || !p.width.is_finite()
-            || !p.height.is_finite()
-            || !p.depth.is_finite()
-            || p.width <= 0.
-            || p.height + p.depth <= 0.
-        {
-            return None;
-        }
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        p.svg.hash(&mut h);
-        Some(Self {
-            key: format!("zmark-math-{:x}", h.finish()).into(),
-            svg: p.svg,
-            width: p.width as f32,
-            ascent: p.height as f32,
-            descent: p.depth as f32,
-        })
-    }
-}
 
 pub(super) enum Atom<'a> {
     Text(&'a Glyph),
@@ -93,11 +30,73 @@ impl Atom<'_> {
     pub(super) fn is_newline(&self) -> bool {
         matches!(self, Self::Text(g) if g.text == "\n")
     }
-    pub(super) fn is_space(&self) -> bool {
-        matches!(self, Self::Text(g) if g.text.chars().all(char::is_whitespace))
+}
+/// Opportunities are computed over the *visible* text, independent of style
+/// boundaries. U+FFFC represents one indivisible formula in the Unicode stream.
+#[derive(Default)]
+pub(super) struct WrapPoints {
+    preferred: Vec<bool>,
+    grapheme: Vec<bool>,
+}
+impl WrapPoints {
+    pub(super) fn new(atoms: &[Atom<'_>]) -> Self {
+        let mut text = String::new();
+        let mut ends = vec![0];
+        for atom in atoms {
+            match atom {
+                Atom::Text(glyph) => text.push_str(&glyph.text),
+                _ => text.push('\u{fffc}'),
+            }
+            ends.push(text.len());
+        }
+        let mut breaks = unicode_linebreak::linebreaks(&text)
+            .map(|(b, _)| b)
+            .peekable();
+        let mut clusters = text
+            .grapheme_indices(true)
+            .map(|(b, s)| b + s.len())
+            .peekable();
+        let mut preferred = Vec::with_capacity(ends.len());
+        let mut grapheme = Vec::with_capacity(ends.len());
+        for byte in ends {
+            while breaks.next_if(|b| *b < byte).is_some() {}
+            while clusters.next_if(|b| *b < byte).is_some() {}
+            let boundary = byte == 0 || clusters.peek() == Some(&byte);
+            grapheme.push(boundary);
+            preferred.push(boundary && breaks.peek() == Some(&byte));
+        }
+        Self {
+            preferred,
+            grapheme,
+        }
+    }
+
+    pub(super) fn row_end(&self, atoms: &[Atom<'_>], x: &[f32], start: usize, width: f32) -> usize {
+        let mut last_break = None;
+        let mut last_cluster = start;
+        for end in start..atoms.len() {
+            if atoms[end].display_math() {
+                return if end == start { end + 1 } else { end };
+            }
+            if atoms[end].is_newline() {
+                return end + 1;
+            }
+            if self.grapheme.is_empty() {
+                continue;
+            }
+            if self.grapheme[end] {
+                last_cluster = end;
+                if self.preferred[end] && end > start {
+                    last_break = Some(end);
+                }
+            }
+            if x[end + 1] - x[start] > width && last_cluster > start {
+                return last_break.unwrap_or(last_cluster);
+            }
+        }
+        atoms.len()
     }
 }
-
 // Math fonts commonly omit CJK faces. A plain CJK label needs the same
 // upright, language-aware fallback as the surrounding text. TeX uses the math engine.
 fn native_math_label(tex: &str) -> bool {
@@ -118,34 +117,44 @@ fn native_math_label(tex: &str) -> bool {
     }) && has_letter
 }
 
-pub(super) fn atoms(
-    line: &LiveLine,
+pub(super) fn equation<'a>(
+    span: &'a MathSpan,
+    font: f32,
+    available: f32,
+    cache: &mut FormulaCache,
+    pending: &mut FormulaUses,
+) -> Option<Atom<'a>> {
+    let (font, _) = script_metrics(span.style.script, font);
+    if (span.display && span.tex.trim().is_empty())
+        || (native_math_label(&span.tex)
+            && span.tex.trim().chars().count() as f32 * font <= available)
+    {
+        return Some(Atom::MathLabel(span));
+    }
+    let picture = cache.lookup(span, pending)?;
+    if picture.width * font > available * 2. || (picture.ascent + picture.descent) * font > 700. {
+        return None;
+    }
+    let em = font.min(available / picture.width);
+    Some(Atom::Formula(span, picture, em))
+}
+
+pub(super) fn atoms<'a>(
+    line: &'a LiveLine,
     revealed: Option<usize>,
     font: f32,
     available: f32,
-) -> Vec<Atom<'_>> {
+    cache: &mut FormulaCache,
+    pending: &mut FormulaUses,
+) -> Vec<Atom<'a>> {
     let mut result = Vec::with_capacity(line.glyphs.len());
     let mut rest = line.glyphs.as_slice();
     for (i, span) in line.math.iter().enumerate() {
         if Some(i) == revealed {
             continue;
         }
-        let atom = if (span.display && span.tex.trim().is_empty())
-            || (native_math_label(&span.tex)
-                && span.tex.trim().chars().count() as f32 * font <= available)
-        {
-            Atom::MathLabel(span)
-        } else {
-            let Some(picture) = Formula::load(span) else {
-                continue;
-            };
-            if picture.width * font > available * 2.
-                || (picture.ascent + picture.descent) * font > 700.
-            {
-                continue;
-            }
-            let em = font.min(available / picture.width);
-            Atom::Formula(span, picture, em)
+        let Some(atom) = equation(span, font, available, cache, pending) else {
+            continue;
         };
         let before = rest.partition_point(|g| g.source.end <= span.source.start);
         result.extend(rest[..before].iter().map(Atom::Text));
@@ -166,7 +175,7 @@ enum Ink {
         slant: bool,
         thicken: bool,
     },
-    Math(Arc<Formula>),
+    Math(Arc<Formula>, TextRun),
 }
 struct Piece {
     x: f32,
@@ -210,6 +219,14 @@ fn readable(ink: Hsla, bg: Hsla, body: Hsla) -> Hsla {
         black()
     } else {
         white()
+    }
+}
+
+fn script_metrics(script: Script, font: f32) -> (f32, f32) {
+    match script {
+        Script::Super => (font * 0.72, font * 0.36),
+        Script::Sub => (font * 0.72, -font * 0.2),
+        Script::Normal => (font, 0.),
     }
 }
 
@@ -294,11 +311,12 @@ impl RichRow {
             let x = row.width();
             match &atoms[i] {
                 Atom::MathLabel(span) => {
+                    let (size, rise) = script_metrics(span.style.script, font);
                     let text = span.tex.trim();
-                    let run = text_run(&InlineStyle::default(), kind, text.len(), theme);
+                    let run = text_run(&span.style, kind, text.len(), theme);
                     let shaped = window.text_system().shape_line(
                         text.to_owned().into(),
-                        px(font),
+                        px(size),
                         std::slice::from_ref(&run),
                         None,
                     );
@@ -309,18 +327,18 @@ impl RichRow {
                             f32::from(shaped.width)
                         },
                     );
-                    row.add_text(shaped, run, 0., x, window);
+                    row.add_text(shaped, run, rise, x, window);
                     i += 1;
                 }
-                Atom::Formula(_, p, em) => {
+                Atom::Formula(span, p, em) => {
                     let width = p.width * em;
                     row.push(Piece {
                         x,
                         width,
                         ascent: p.ascent * em,
                         descent: p.descent * em,
-                        rise: 0.,
-                        ink: Ink::Math(p.clone()),
+                        rise: script_metrics(span.style.script, font).1,
+                        ink: Ink::Math(p.clone(), text_run(&span.style, kind, 0, theme)),
                     });
                     row.positions.push(x + width);
                     i += 1;
@@ -340,11 +358,7 @@ impl RichRow {
                         i += 1;
                     }
                     let run = text_run(style, kind, text.len(), theme);
-                    let (size, rise) = match style.script {
-                        Script::Super => (font * 0.72, font * 0.36),
-                        Script::Sub => (font * 0.72, -font * 0.2),
-                        Script::Normal => (font, 0.),
-                    };
+                    let (size, rise) = script_metrics(style.script, font);
                     let shaped = window.text_system().shape_line(
                         text.into(),
                         px(size),
@@ -487,16 +501,18 @@ impl RichRow {
         cx: &mut App,
     ) {
         for p in &self.pieces {
-            if let Ink::Text { line, .. } = &p.ink {
-                let origin = origin + point(px(p.x), px(self.baseline(height) - p.ascent - p.rise));
-                let _ = line.paint_background(
-                    origin,
-                    px(p.ascent + p.descent),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
+            let origin = origin + point(px(p.x), px(self.baseline(height) - p.ascent - p.rise));
+            let size_y = px(p.ascent + p.descent);
+            match &p.ink {
+                Ink::Text { line, .. } => {
+                    let _ =
+                        line.paint_background(origin, size_y, TextAlign::Left, None, window, cx);
+                }
+                Ink::Math(_, style) => {
+                    if let Some(bg) = style.background_color {
+                        window.paint_quad(fill(Bounds::new(origin, size(px(p.width), size_y)), bg));
+                    }
+                }
             }
         }
     }
@@ -505,7 +521,6 @@ impl RichRow {
         &self,
         origin: Point<Pixels>,
         height: f32,
-        theme: &crate::theme::ThemeColors,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -513,15 +528,30 @@ impl RichRow {
             let origin = origin + point(px(p.x), px(self.baseline(height) - p.ascent - p.rise));
             let height = p.ascent + p.descent;
             match &p.ink {
-                Ink::Math(f) => {
+                Ink::Math(f, style) => {
                     let _ = window.paint_svg(
                         Bounds::new(origin, size(px(p.width), px(height))),
                         f.key.clone(),
                         Some(f.svg.as_bytes()),
                         TransformationMatrix::unit(),
-                        readable(theme.text_primary, theme.bg, theme.text_primary),
+                        style.color,
                         cx,
                     );
+                    let baseline = origin + point(px(0.), px(p.ascent));
+                    if let Some(underline) = &style.underline {
+                        window.paint_underline(
+                            baseline + point(px(0.), px(1.)),
+                            px(p.width),
+                            underline,
+                        );
+                    }
+                    if let Some(strike) = &style.strikethrough {
+                        window.paint_strikethrough(
+                            baseline - point(px(0.), px(p.ascent * 0.4)),
+                            px(p.width),
+                            strike,
+                        );
+                    }
                 }
                 Ink::Text {
                     line,
@@ -586,6 +616,20 @@ mod tests {
         for tex in ["", "x", "中+x", r"\frac{一}{二}", "一\n二"] {
             assert!(!native_math_label(tex));
         }
+    }
+
+    #[test]
+    fn wrap_points_follow_punctuation_and_keep_grapheme_clusters_whole() {
+        let lines = zmark_core::live::project("甲乙，丙e\u{301}👩🏽‍💻");
+        let atoms: Vec<_> = lines[0].glyphs.iter().map(Atom::Text).collect();
+        let breaks = WrapPoints::new(&atoms);
+        assert!(!breaks.preferred[2]); // No break before the Chinese comma.
+        assert!(breaks.preferred[3]);
+        assert!(!breaks.grapheme[5]); // e + combining acute.
+        assert!(breaks.grapheme[6]);
+        assert!(breaks.grapheme[7..atoms.len()].iter().all(|b| !b));
+        let widths: Vec<_> = (0..=atoms.len()).map(|i| i as f32).collect();
+        assert_eq!(breaks.row_end(&atoms, &widths, 6, 1.), atoms.len());
     }
 
     #[test]

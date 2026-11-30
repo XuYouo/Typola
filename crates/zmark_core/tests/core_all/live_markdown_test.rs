@@ -119,6 +119,8 @@ fn caret_reveals_only_the_emphasis_being_edited() {
     }
     let code = project(r"`*原样*` \*原样\*");
     assert!(code[0].emphasis.is_empty());
+    assert_eq!(code[0].other_delimiters.len(), 2);
+    assert_eq!(visible(&code[0]), "*原样* *原样*");
 }
 
 #[test]
@@ -149,4 +151,61 @@ fn display_fences_preserve_tex_across_markdown_and_blank_lines() {
     let empty = project("$$\n\n$$");
     assert_eq!(empty[1].math[0].tex.as_ref(), "");
     assert!(project("价格 $5–$10")[0].math.is_empty());
+}
+
+#[test]
+fn cjk_quoted_emphasis_is_lossless_and_scoped() {
+    let raw = r#"阅读**《说明》**再看*“用法”*，代码 `**《保留》**` 与 $a*b$。"#;
+    let lines = project(raw);
+    let row = &lines[0];
+    assert_eq!(
+        visible(row),
+        "阅读《说明》再看“用法”，代码 **《保留》** 与 $a*b$。"
+    );
+    assert!(
+        row.glyphs
+            .iter()
+            .find(|g| g.text == "说")
+            .unwrap()
+            .style
+            .bold
+    );
+    assert!(
+        row.glyphs
+            .iter()
+            .find(|g| g.text == "用")
+            .unwrap()
+            .style
+            .italic
+    );
+    for g in &row.glyphs {
+        assert_eq!(raw.chars().nth(g.source.start), g.text.chars().next());
+    }
+    assert!(row
+        .with_delimiters(&row.revealed_delimiters(0, Some((0, 5))))
+        .glyphs
+        .iter()
+        .map(|g| g.text.as_str())
+        .collect::<String>()
+        .contains("**《说明》**"));
+}
+
+#[test]
+fn highlights_nest_in_prose_and_remain_literal_in_code_and_math() {
+    let rows = project(r#"==**重点**与 $x$== `==原样==` $a==b$ \==转义=="#);
+    let row = &rows[0];
+    assert_eq!(visible(row), "重点与 $x$ ==原样== $a==b$ ==转义==");
+    assert!(row.glyphs[0].style.bold && row.glyphs[0].style.mark);
+    assert!(row.math[0].style.mark);
+    assert!(!row.math[1].style.mark);
+    assert!(row
+        .glyphs
+        .iter()
+        .filter(|g| g.style.code)
+        .all(|g| !g.style.mark));
+    let code = project("左 `` ` `` 右");
+    let tick = code[0].glyphs.iter().find(|g| g.style.code).unwrap();
+    assert_eq!(tick.source, 5..6);
+    let active = code[0].with_delimiters(&code[0].revealed_delimiters(0, Some((0, 5))));
+    assert_eq!(active.glyphs.iter().filter(|g| g.text == "`").count(), 5);
 }

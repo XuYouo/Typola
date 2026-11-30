@@ -1,5 +1,6 @@
 //! A lossless editing projection. All ranges are character offsets in the original
 //! Markdown, so presentation never rewrites a document or owns an undo history.
+mod cjk;
 pub use pulldown_cmark::Alignment;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{borrow::Cow, ops::Range, sync::Arc};
@@ -31,6 +32,7 @@ pub enum Script {
 pub struct MathSpan {
     pub source: Range<usize>,
     pub tex: Arc<str>,
+    pub style: InlineStyle,
     pub display: bool,
     pub lines_before: usize,
     pub lines_after: usize,
@@ -38,10 +40,10 @@ pub struct MathSpan {
     pub last_col: usize,
 }
 
-/// The two delimiter runs of a parsed emphasis span can be on different rows.
+/// The two delimiter runs of a parsed inline span can be on different rows.
 /// Relative line numbers allow the editor to reuse a chunk after lines move.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EmphasisDelimiter {
+pub struct InlineDelimiter {
     col: usize,
     width: usize,
     ch: char,
@@ -49,6 +51,8 @@ pub struct EmphasisDelimiter {
     line_distance: usize,
     other_col: usize,
 }
+
+pub type EmphasisDelimiter = InlineDelimiter;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph {
@@ -86,6 +90,7 @@ pub struct LiveLine {
     pub math: Vec<MathSpan>,
     pub math_block_opener: bool,
     pub emphasis: Vec<EmphasisDelimiter>,
+    pub other_delimiters: Vec<InlineDelimiter>,
     pub fence_lines: usize,
     pub images: Vec<String>,
     pub diagram: Option<Arc<str>>,
@@ -106,7 +111,7 @@ impl LiveLine {
             return Vec::new();
         };
         let mut visible = Vec::new();
-        for d in &self.emphasis {
+        for d in self.emphasis.iter().chain(&self.other_delimiters) {
             let (open, close) = if d.opening {
                 ((row, d.col), (row + d.line_distance, d.other_col))
             } else {
@@ -119,6 +124,24 @@ impl LiveLine {
         visible.sort_unstable();
         visible.dedup();
         visible
+    }
+
+    /// Remove the parsed wrappers emptied by this edit in the same undo step.
+    pub fn deletion_range(&self, mut range: Range<usize>) -> Range<usize> {
+        while let Some(open) = self
+            .emphasis
+            .iter()
+            .chain(&self.other_delimiters)
+            .find(|d| {
+                d.opening
+                    && d.line_distance == 0
+                    && d.col + d.width == range.start
+                    && d.other_col == range.end + d.width
+            })
+        {
+            range = open.col..open.other_col;
+        }
+        range
     }
 
     pub fn with_delimiters(&self, visible: &[(usize, char)]) -> Cow<'_, Self> {
@@ -144,7 +167,7 @@ impl LiveLine {
             stops.push(glyph.source.start);
             stops.push(glyph.source.end);
         }
-        for delimiter in &self.emphasis {
+        for delimiter in self.emphasis.iter().chain(&self.other_delimiters) {
             stops.push(if delimiter.opening {
                 delimiter.col
             } else {
@@ -305,6 +328,40 @@ fn display_blocks(text: &str) -> (Cow<'_, str>, Vec<Range<usize>>) {
     )
 }
 
+fn record_delimiters(
+    lines: &mut [LiveLine],
+    first: usize,
+    start: usize,
+    last: usize,
+    end: usize,
+    width: usize,
+    ch: char,
+) {
+    fn markers(line: &mut LiveLine, ch: char) -> &mut Vec<InlineDelimiter> {
+        if matches!(ch, '*' | '_') {
+            &mut line.emphasis
+        } else {
+            &mut line.other_delimiters
+        }
+    }
+    markers(&mut lines[first], ch).push(InlineDelimiter {
+        col: start,
+        width,
+        ch,
+        opening: true,
+        line_distance: last - first,
+        other_col: end,
+    });
+    markers(&mut lines[last], ch).push(InlineDelimiter {
+        col: end - width,
+        width,
+        ch,
+        opening: false,
+        line_distance: last - first,
+        other_col: start,
+    });
+}
+
 fn record_math(
     lines: &mut [LiveLine],
     first: usize,
@@ -313,6 +370,7 @@ fn record_math(
     last_col: usize,
     tex: Arc<str>,
     display: bool,
+    style: &InlineStyle,
 ) {
     for (offset, line) in lines[first..=last].iter_mut().enumerate() {
         let remaining = last - first - offset;
@@ -323,6 +381,7 @@ fn record_math(
                 line.len
             }),
             tex: tex.clone(),
+            style: style.clone(),
             display,
             lines_before: offset,
             lines_after: remaining,
@@ -395,7 +454,16 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
         let first = at(block.start);
         let last = at(block.end - 1);
         let tex = text[starts[first + 1]..starts[last]].trim_end_matches(['\r', '\n']);
-        record_math(&mut lines, first, last, 0, 2, Arc::from(tex), true);
+        record_math(
+            &mut lines,
+            first,
+            last,
+            0,
+            2,
+            Arc::from(tex),
+            true,
+            &InlineStyle::default(),
+        );
         append_text(
             &mut lines,
             &raw,
@@ -553,27 +621,24 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
                 | Tag::Link { .. }
                 | Tag::Image { .. }),
             ) => {
-                if matches!(tag, Tag::Strong | Tag::Emphasis) {
-                    let width = if matches!(tag, Tag::Strong) { 2 } else { 1 };
-                    let ch = text.as_bytes()[range.start] as char;
+                let width = match tag {
+                    Tag::Strong => 2,
+                    Tag::Strikethrough if text[range.clone()].starts_with("~~") => 2,
+                    Tag::Emphasis | Tag::Strikethrough | Tag::Subscript | Tag::Superscript => 1,
+                    _ => 0,
+                };
+                if width > 0 {
                     let start = char_at(raw[first], range.start - starts[first]);
                     let end = char_at(raw[last], range.end - starts[last]);
-                    lines[first].emphasis.push(EmphasisDelimiter {
-                        col: start,
+                    record_delimiters(
+                        &mut lines,
+                        first,
+                        start,
+                        last,
+                        end,
                         width,
-                        ch,
-                        opening: true,
-                        line_distance: last - first,
-                        other_col: end,
-                    });
-                    lines[last].emphasis.push(EmphasisDelimiter {
-                        col: end - width,
-                        width,
-                        ch,
-                        opening: false,
-                        line_distance: last - first,
-                        other_col: start,
-                    });
+                        text.as_bytes()[range.start] as char,
+                    );
                 }
                 styles.push(style.clone());
                 match tag {
@@ -720,24 +785,30 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
             }
             Event::Code(value) => {
                 ink.code = true;
-                if first == last {
-                    append_text(&mut lines, &raw, &starts, text, range, &value, &ink);
-                } else {
-                    // The editor has a row per source line. Keep every code character
-                    // on its own row even when the parser normalizes newlines to spaces.
-                    let source = &text[range.clone()];
-                    let delimiter = source.bytes().take_while(|b| *b == 96).count();
-                    let body = range.start + delimiter..range.end - delimiter;
-                    append_text(
+                let delimiter = text[range.clone()]
+                    .bytes()
+                    .take_while(|b| *b == b'`')
+                    .count();
+                if delimiter > 0 {
+                    record_delimiters(
                         &mut lines,
-                        &raw,
-                        &starts,
-                        text,
-                        body.clone(),
-                        &text[body],
-                        &ink,
+                        first,
+                        char_at(raw[first], range.start - starts[first]),
+                        last,
+                        char_at(raw[last], range.end - starts[last]),
+                        delimiter,
+                        '`',
                     );
                 }
+                let body = range.start + delimiter..range.end - delimiter;
+                // The parser normalizes multiline code to spaces. Keep characters on
+                // their source row, excluding the actual opening and closing runs.
+                let content = if first == last {
+                    value.as_ref()
+                } else {
+                    &text[body.clone()]
+                };
+                append_text(&mut lines, &raw, &starts, text, body, content, &ink);
             }
             Event::InlineMath(ref tex) | Event::DisplayMath(ref tex) => {
                 let display = matches!(event, Event::DisplayMath(_));
@@ -758,6 +829,7 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
                         last_col,
                         Arc::from(tex.as_ref()),
                         display,
+                        &ink,
                     );
                 }
                 append_text(
@@ -779,6 +851,17 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
     for (index, line) in lines.iter_mut().enumerate() {
         if !line.glyphs.is_sorted_by_key(|g| g.source.start) {
             line.glyphs.sort_by_key(|g| g.source.start);
+        }
+        if !literal_html[index]
+            && matches!(
+                line.kind,
+                LineKind::Text | LineKind::Heading(_) | LineKind::Table { .. }
+            )
+        {
+            cjk::project_emphasis(raw[index], line);
+            if raw[index].contains("==") {
+                project_highlights(raw[index], line);
+            }
         }
         line.math_block_opener = raw[index].trim_end() == "$$"
             && !literal_html[index]
@@ -841,6 +924,77 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
         }
     }
     lines.into_iter().map(Arc::new).collect()
+}
+
+// Parse the Typora highlight extension over visible literal equals signs. Backed
+// by the source map, this also permits nested emphasis, links and code inside a mark.
+fn project_highlights(raw: &str, line: &mut LiveLine) {
+    let chars: Vec<_> = raw.chars().collect();
+    let mut opening = None;
+    let mut pairs = Vec::new();
+    for glyph in &line.glyphs {
+        let col = glyph.source.start;
+        if glyph.text != "="
+            || glyph.style.code
+            || glyph.source.len() != 1
+            || chars.get(col..col + 2) != Some(&['=', '='][..])
+            || col.checked_sub(1).is_some_and(|i| chars[i] == '=')
+            || chars.get(col + 2) == Some(&'=')
+            || line.math.iter().any(|m| m.source.contains(&col))
+            || chars[..col]
+                .iter()
+                .rev()
+                .take_while(|&&c| c == '\\')
+                .count()
+                % 2
+                == 1
+        {
+            continue;
+        }
+        let cell = line.cells.partition_point(|r| r.end <= col);
+        let can_close = col
+            .checked_sub(1)
+            .is_some_and(|i| !chars[i].is_whitespace());
+        if let Some((start, open_cell)) = opening {
+            if cell == open_cell && can_close {
+                pairs.push((start, col));
+                opening = None;
+                continue;
+            }
+        }
+        if chars.get(col + 2).is_some_and(|c| !c.is_whitespace()) {
+            opening = Some((col, cell));
+        }
+    }
+    if pairs.is_empty() {
+        return;
+    }
+    for &(start, close) in &pairs {
+        record_delimiters(std::slice::from_mut(line), 0, start, 0, close + 2, 2, '=');
+    }
+    let mut pair = 0;
+    line.glyphs.retain_mut(|g| {
+        let col = g.source.start;
+        while pair < pairs.len() && col >= pairs[pair].1 + 2 {
+            pair += 1;
+        }
+        let Some(&(start, close)) = pairs.get(pair) else {
+            return true;
+        };
+        if col < start {
+            return true;
+        }
+        if col < start + 2 || col >= close {
+            return false;
+        }
+        g.style.mark = true;
+        true
+    });
+    for span in &mut line.math {
+        span.style.mark |= pairs
+            .iter()
+            .any(|&(start, close)| start + 2 <= span.source.start && span.source.end <= close);
+    }
 }
 
 // CommonMark omits paragraph indentation, trailing spaces and the spaces of a
