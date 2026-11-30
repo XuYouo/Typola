@@ -248,6 +248,9 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
                 },
             }];
         }
+        if matches!(line.kind, LineKind::Text | LineKind::Heading(_)) {
+            preserve_edge_spaces(raw[index], line);
+        }
         if matches!(line.kind, LineKind::Code | LineKind::Fence) {
             let prefix = if line.kind == LineKind::Fence {
                 raw[index]
@@ -273,6 +276,40 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
         }
     }
     lines.into_iter().map(Arc::new).collect()
+}
+
+// CommonMark omits paragraph indentation, trailing spaces and the spaces of a
+// hard break from text events. The editor still needs a caret stop for each.
+fn preserve_edge_spaces(raw: &str, line: &mut LiveLine) {
+    let space = |c: char| matches!(c, ' ' | '\t');
+    let glyph = |(col, ch): (usize, char)| Glyph {
+        text: ch.to_string(),
+        source: col..col + 1,
+        style: InlineStyle::default(),
+    };
+    let plain =
+        line.kind == LineKind::Text && !line.quote && line.bullet.is_none() && line.task.is_none();
+    let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    let leading = raw.chars().take_while(|&c| space(c)).count();
+    if plain && leading > 0 {
+        // These columns now have real font advances instead of a synthetic block inset.
+        line.indent = 0;
+        let missing = leading.min(line.content_start());
+        line.glyphs
+            .splice(0..0, raw.chars().take(missing).enumerate().map(glyph));
+    }
+    let trailing = raw.chars().rev().take_while(|&c| space(c)).count();
+    if trailing == 0 {
+        return;
+    }
+    let mut start = raw.chars().count() - trailing;
+    if line.glyphs.is_empty() && !plain {
+        // The first separator belongs to a heading/list/quote marker.
+        start += 1;
+    }
+    start = start.max(line.glyphs.last().map_or(0, |g| g.source.end));
+    line.glyphs
+        .extend(raw.chars().enumerate().skip(start).map(glyph));
 }
 
 fn append_text(

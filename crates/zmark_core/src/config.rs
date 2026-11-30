@@ -506,6 +506,12 @@ pub struct Preferences {
     /// Explicit compiler overrides keyed by the main TeX document.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub latex_engines: BTreeMap<PathBuf, LatexEngine>,
+    /// The PDF occupies the leading pane in the LaTeX split view.
+    #[serde(default)]
+    pub latex_pdf_on_left: bool,
+    /// Last visible state of workspace folders, including collapsed parents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sidebar_folder_states: BTreeMap<PathBuf, bool>,
     /// Body and interface font family; `""` or `"system-ui"` keeps the platform default.
     pub font_family: String,
     /// Code block and source editor font family; `""` keeps the platform default.
@@ -575,6 +581,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             latex_engines: BTreeMap::new(),
+            latex_pdf_on_left: false,
+            sidebar_folder_states: BTreeMap::new(),
             font_family: "system-ui".to_string(),
             code_font_family: String::new(),
             font_size: 16.0,

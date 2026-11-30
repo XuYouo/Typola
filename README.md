@@ -52,7 +52,7 @@ Outline notebooks appear alongside Markdown files in the sidebar with a distinct
 
 ### LaTeX and live PDF preview
 
-Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. While PDF.js renders the visible pages from a successful build, the previous PDF stays on screen. The reader swaps them at the same reading position and zoom. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
+Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. Right-click the split button to swap the source and PDF panes. ZMark remembers their order and the expanded folders in the sidebar. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. While PDF.js renders the visible pages from a successful build, the previous PDF stays on screen. The reader swaps them at the same reading position and zoom. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
 
 The bundled PDF.js reader fits each page to the pane width and scrolls continuously by default. Drag to select and copy text, use the magnifier to search the document, or jump with the page number, thumbnails, or document outline. **File → Open** also opens an existing PDF in its own reader window.
 

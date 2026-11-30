@@ -775,26 +775,31 @@ impl WorkspaceView {
                     {
                         return (row.offset, row.positions.clone());
                     }
-                    let mut spans = HashMap::new();
-                    let mut cache = self.syntax_cache.lock().unwrap();
-                    for block in self.source_code_blocks.iter().filter(|block| {
-                        visual.physical_line_idx >= block.fence_open_line
-                            && visual.physical_line_idx
-                                <= block
-                                    .fence_close_line
-                                    .unwrap_or(self.state.editor.lines.len() - 1)
-                    }) {
-                        if let Some(tokens) = cache.get(&block.key) {
-                            spans.insert(block.key.clone(), tokens);
+                    let tokens = if let Some(highlight) = self.tex_highlight() {
+                        crate::views::editor::tex_tokens(highlight, visual.physical_line_idx,
+                            &self.state.editor.lines[visual.physical_line_idx], crate::views::editor::tex_family(window.text_system()))
+                    } else {
+                        let mut spans = HashMap::new();
+                        let mut cache = self.syntax_cache.lock().unwrap();
+                        for block in self.source_code_blocks.iter().filter(|block| {
+                            visual.physical_line_idx >= block.fence_open_line
+                                && visual.physical_line_idx
+                                    <= block
+                                        .fence_close_line
+                                        .unwrap_or(self.state.editor.lines.len() - 1)
+                        }) {
+                            if let Some(tokens) = cache.get(&block.key) {
+                                spans.insert(block.key.clone(), tokens);
+                            }
                         }
-                    }
-                    let tokens = crate::views::editor::physical_line_tokens(
-                        visual.physical_line_idx,
-                        &self.state.editor.lines[visual.physical_line_idx],
-                        &self.source_code_blocks,
-                        !self.state.doc().is_parse_stale(),
-                        &spans,
-                    );
+                        crate::views::editor::physical_line_tokens(
+                            visual.physical_line_idx,
+                            &self.state.editor.lines[visual.physical_line_idx],
+                            &self.source_code_blocks,
+                            !self.state.doc().is_parse_stale(),
+                            &spans,
+                        )
+                    };
                     let tokens = crate::views::editor::slice_tokens_for_visual_subline(
                         &tokens,
                         visual.char_start,
@@ -807,7 +812,7 @@ impl WorkspaceView {
                         Arc::new(crate::views::editor::token_char_positions(
                             window.text_system(),
                             &tokens,
-                            self.state.preferences.font_size,
+                            self.source_font_size(),
                         )),
                     )
                 });

@@ -1,6 +1,7 @@
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownTokenKind {
+    Tex(&'static str, crate::latex::highlight::TexStyle),
     HeadingPrefix,
     HeadingText,
     BlockquotePrefix,
