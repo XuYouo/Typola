@@ -36,7 +36,9 @@ fn main() {
         zmark_app::welcome::initial_document(initial_path, preferences.locale)
     };
 
-    let app = gpui_platform::application().with_assets(AppAssets);
+    let platform = gpui_platform::current_platform(false);
+    let glyphs = zmark_app::platform::emphasis::EmphasisGlyphs::new(platform.text_system());
+    let app = Application::with_platform(platform).with_assets(AppAssets);
     // Finder "Open With" and double-clicks arrive as open-URL events, not argv.
     // Buffer them until the window exists; cold-launch events can come first.
     let (open_tx, mut open_rx) = futures::channel::mpsc::unbounded::<Vec<String>>();
@@ -47,6 +49,7 @@ fn main() {
         // GPUI creates its own NSApplication subclass during run(). Touching the
         // shared application before this point makes GPUI write its `platform`
         // ivar to the plain NSApplication and panic at startup.
+        cx.set_global(glyphs);
         zmark_app::theme::init_components(cx);
         zmark_app::platform::register_application_icon();
         zmark_app::actions::sync_key_bindings(&preferences, cx);

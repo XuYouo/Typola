@@ -2,7 +2,7 @@
 //! Markdown, so presentation never rewrites a document or owns an undo history.
 pub use pulldown_cmark::Alignment;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::{ops::Range, sync::Arc};
+use std::{borrow::Cow, ops::Range, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InlineStyle {
@@ -36,6 +36,18 @@ pub struct MathSpan {
     pub lines_after: usize,
     pub first_col: usize,
     pub last_col: usize,
+}
+
+/// The two delimiter runs of a parsed emphasis span can be on different rows.
+/// Relative line numbers allow the editor to reuse a chunk after lines move.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmphasisDelimiter {
+    col: usize,
+    width: usize,
+    ch: char,
+    opening: bool,
+    line_distance: usize,
+    other_col: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +84,8 @@ pub struct LiveLine {
     pub cells: Vec<Range<usize>>,
     pub alignments: Arc<[Alignment]>,
     pub math: Vec<MathSpan>,
+    pub math_block_opener: bool,
+    pub emphasis: Vec<EmphasisDelimiter>,
     pub fence_lines: usize,
     pub images: Vec<String>,
     pub diagram: Option<Arc<str>>,
@@ -83,11 +97,59 @@ impl LiveLine {
         self.glyphs.first().map_or(self.len, |g| g.source.start)
     }
 
+    pub fn revealed_delimiters(
+        &self,
+        row: usize,
+        cursor: Option<(usize, usize)>,
+    ) -> Vec<(usize, char)> {
+        let Some(cursor) = cursor else {
+            return Vec::new();
+        };
+        let mut visible = Vec::new();
+        for d in &self.emphasis {
+            let (open, close) = if d.opening {
+                ((row, d.col), (row + d.line_distance, d.other_col))
+            } else {
+                ((row - d.line_distance, d.other_col), (row, d.col + d.width))
+            };
+            if open < cursor && cursor < close {
+                visible.extend((d.col..d.col + d.width).map(|col| (col, d.ch)));
+            }
+        }
+        visible.sort_unstable();
+        visible.dedup();
+        visible
+    }
+
+    pub fn with_delimiters(&self, visible: &[(usize, char)]) -> Cow<'_, Self> {
+        if visible.is_empty() {
+            return Cow::Borrowed(self);
+        }
+        let mut active = self.clone();
+        active.glyphs.extend(visible.iter().map(|&(col, ch)| Glyph {
+            source: col..col + 1,
+            text: ch.to_string(),
+            style: InlineStyle {
+                syntax: Some(crate::syntax::SyntaxRole::Comment),
+                ..Default::default()
+            },
+        }));
+        active.glyphs.sort_by_key(|g| g.source.start);
+        Cow::Owned(active)
+    }
+
     pub fn stops(&self) -> Vec<usize> {
         let mut stops = Vec::with_capacity(self.glyphs.len() + 2);
         for glyph in &self.glyphs {
             stops.push(glyph.source.start);
             stops.push(glyph.source.end);
+        }
+        for delimiter in &self.emphasis {
+            stops.push(if delimiter.opening {
+                delimiter.col
+            } else {
+                delimiter.col + delimiter.width
+            });
         }
         for cell in &self.cells {
             stops.push(cell.start);
@@ -189,6 +251,87 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
     project_fragment(text, true)
 }
 
+// Reserve top-level $$ blocks before parsing prose. TeX may contain blank lines,
+// ampersands, alignment rows and other characters that also start Markdown blocks.
+// Keeping byte offsets intact lets references on either side resolve normally.
+fn display_blocks(text: &str) -> (Cow<'_, str>, Vec<Range<usize>>) {
+    let mut candidates = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        if line.trim_end() == "$$" {
+            candidates.push((offset, true));
+        }
+        offset += line.len();
+    }
+    if candidates.len() < 2 {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+    for (event, span) in Parser::new_ext(text, options() - Options::ENABLE_MATH).into_offset_iter()
+    {
+        if matches!(
+            event,
+            Event::Start(Tag::CodeBlock(_) | Tag::HtmlBlock | Tag::BlockQuote(_) | Tag::Item)
+                | Event::Code(_)
+                | Event::InlineHtml(_)
+        ) {
+            let a = candidates.partition_point(|(p, _)| *p < span.start);
+            let b = candidates.partition_point(|(p, _)| *p < span.end);
+            for (_, valid) in &mut candidates[a..b] {
+                *valid = false;
+            }
+        }
+    }
+    let mut fences = candidates
+        .into_iter()
+        .filter_map(|(at, valid)| valid.then_some(at));
+    let mut blocks = Vec::new();
+    while let (Some(start), Some(end)) = (fences.next(), fences.next()) {
+        blocks.push(start..end + 2);
+    }
+    if blocks.is_empty() {
+        return (Cow::Borrowed(text), blocks);
+    }
+    let mut masked = text.as_bytes().to_vec();
+    for block in &blocks {
+        for byte in &mut masked[block.clone()] {
+            if !matches!(*byte, b'\n' | b'\r') {
+                *byte = b' ';
+            }
+        }
+    }
+    (
+        Cow::Owned(String::from_utf8(masked).expect("only complete lines were replaced")),
+        blocks,
+    )
+}
+
+fn record_math(
+    lines: &mut [LiveLine],
+    first: usize,
+    last: usize,
+    first_col: usize,
+    last_col: usize,
+    tex: Arc<str>,
+    display: bool,
+) {
+    for (offset, line) in lines[first..=last].iter_mut().enumerate() {
+        let remaining = last - first - offset;
+        line.math.push(MathSpan {
+            source: (if offset == 0 { first_col } else { 0 })..(if remaining == 0 {
+                last_col
+            } else {
+                line.len
+            }),
+            tex: tex.clone(),
+            display,
+            lines_before: offset,
+            lines_after: remaining,
+            first_col,
+            last_col,
+        });
+    }
+}
+
 pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> {
     let raw: Vec<&str> = text.split('\n').collect();
     if document_start {
@@ -247,7 +390,23 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
     let mut links = linkify::LinkFinder::new();
     links.url_must_have_scheme(false);
     let mut html_styles: Vec<(String, HtmlStyle)> = Vec::new();
-    let parser = Parser::new_ext(text, options());
+    let (prose, blocks) = display_blocks(text);
+    for block in blocks {
+        let first = at(block.start);
+        let last = at(block.end - 1);
+        let tex = text[starts[first + 1]..starts[last]].trim_end_matches(['\r', '\n']);
+        record_math(&mut lines, first, last, 0, 2, Arc::from(tex), true);
+        append_text(
+            &mut lines,
+            &raw,
+            &starts,
+            text,
+            block.clone(),
+            &text[block],
+            &InlineStyle::default(),
+        );
+    }
+    let parser = Parser::new_ext(&prose, options());
     // Reference definitions have a source span but produce no visible events.
     for (_, def) in parser.reference_definitions().iter() {
         append_text(
@@ -394,6 +553,28 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
                 | Tag::Link { .. }
                 | Tag::Image { .. }),
             ) => {
+                if matches!(tag, Tag::Strong | Tag::Emphasis) {
+                    let width = if matches!(tag, Tag::Strong) { 2 } else { 1 };
+                    let ch = text.as_bytes()[range.start] as char;
+                    let start = char_at(raw[first], range.start - starts[first]);
+                    let end = char_at(raw[last], range.end - starts[last]);
+                    lines[first].emphasis.push(EmphasisDelimiter {
+                        col: start,
+                        width,
+                        ch,
+                        opening: true,
+                        line_distance: last - first,
+                        other_col: end,
+                    });
+                    lines[last].emphasis.push(EmphasisDelimiter {
+                        col: end - width,
+                        width,
+                        ch,
+                        opening: false,
+                        line_distance: last - first,
+                        other_col: start,
+                    });
+                }
                 styles.push(style.clone());
                 match tag {
                     Tag::Strong | Tag::DefinitionListTitle => style.bold = true,
@@ -560,24 +741,24 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
             }
             Event::InlineMath(ref tex) | Event::DisplayMath(ref tex) => {
                 let display = matches!(event, Event::DisplayMath(_));
-                let tex: Arc<str> = Arc::from(tex.as_ref());
-                let first_col = char_at(raw[first], range.start - starts[first]);
-                let last_col = char_at(raw[last], (range.end - starts[last]).min(raw[last].len()));
-                for n in first..=last {
-                    let line = &mut lines[n];
-                    line.math.push(MathSpan {
-                        source: (if n == first { first_col } else { 0 })..(if n == last {
-                            last_col
-                        } else {
-                            line.len
-                        }),
-                        tex: tex.clone(),
-                        display,
-                        lines_before: n - first,
-                        lines_after: last - n,
+                if display
+                    || !text
+                        .as_bytes()
+                        .get(range.end)
+                        .is_some_and(u8::is_ascii_digit)
+                {
+                    let first_col = char_at(raw[first], range.start - starts[first]);
+                    let last_col =
+                        char_at(raw[last], (range.end - starts[last]).min(raw[last].len()));
+                    record_math(
+                        &mut lines,
+                        first,
+                        last,
                         first_col,
                         last_col,
-                    });
+                        Arc::from(tex.as_ref()),
+                        display,
+                    );
                 }
                 append_text(
                     &mut lines,
@@ -599,6 +780,13 @@ pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> 
         if !line.glyphs.is_sorted_by_key(|g| g.source.start) {
             line.glyphs.sort_by_key(|g| g.source.start);
         }
+        line.math_block_opener = raw[index].trim_end() == "$$"
+            && !literal_html[index]
+            && line.kind == LineKind::Text
+            && !line.quote
+            && line.math.is_empty()
+            && line.glyphs.iter().all(|g| !g.style.code)
+            && line.glyphs.iter().map(|g| g.text.as_str()).eq(["$", "$"]);
         if !literal_html[index]
             && line.kind == LineKind::Text
             && line.math.is_empty()
@@ -763,7 +951,8 @@ fn body_chunks(lines: &[String]) -> Vec<Range<usize>> {
         return Vec::new();
     }
     let text = lines.join("\n");
-    let parser = Parser::new_ext(&text, options());
+    let (prose, blocks) = display_blocks(&text);
+    let parser = Parser::new_ext(&prose, options());
     if parser.reference_definitions().iter().next().is_some() || text.contains("[^") {
         // These labels may affect a use anywhere, including before the definition.
         return vec![0..lines.len()];
@@ -795,5 +984,23 @@ fn body_chunks(lines: &[String]) -> Vec<Range<usize>> {
         }
     }
     ranges.extend((end..lines.len()).map(|n| n..n + 1));
-    ranges
+    if blocks.is_empty() {
+        return ranges;
+    }
+    // A cached chunk must contain both fences and all physical rows of its TeX.
+    ranges.extend(blocks.into_iter().map(|span| {
+        let first = starts.partition_point(|s| *s <= span.start) - 1;
+        let end = starts.partition_point(|s| *s < span.end);
+        first..end
+    }));
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        if let Some(last) = merged.last_mut().filter(|r| r.end > range.start) {
+            last.end = last.end.max(range.end);
+        } else {
+            merged.push(range);
+        }
+    }
+    merged
 }

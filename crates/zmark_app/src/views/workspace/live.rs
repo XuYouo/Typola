@@ -13,7 +13,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use typography::{Atom, RichRow};
+use typography::RichRow;
 use zmark_core::live::{LineKind, LiveLine};
 
 const PAGE_TOP: f32 = 28.0;
@@ -34,6 +34,7 @@ struct Row {
 #[derive(Clone)]
 struct Layout {
     revealed_math: Option<usize>,
+    delimiters: Vec<(usize, char)>,
     editing_rule: bool,
     rows: Vec<Row>,
     height: f32,
@@ -146,7 +147,7 @@ pub(super) struct LiveEditor {
     layout_key: String,
     caret: Arc<Mutex<Caret>>,
     presentation: Arc<Mutex<CaretPresentation>>,
-    edit_cursor: (usize, usize),
+    edit_cursor: Option<(usize, usize)>,
     last_cursor: Option<(usize, usize, usize)>,
     scroll_positions: HashMap<DocKey, Point<Pixels>>,
     pub reveal: bool,
@@ -351,28 +352,32 @@ impl LiveEditor {
         let revealed = line.math.iter().position(|span| {
             let start = (index - span.lines_before, span.first_col);
             let end = (index + span.lines_after, span.last_col);
-            (self.edit_cursor > start && self.edit_cursor < end)
-                || (start.0 != end.0 && self.edit_cursor == end)
+            self.edit_cursor
+                .is_some_and(|cursor| start < cursor && cursor < end)
         });
+        let delimiters = line.revealed_delimiters(index, self.edit_cursor);
         let editing_rule = line.kind == LineKind::Rule
-            && self.edit_cursor.0 == index
-            && (1..line.len).contains(&self.edit_cursor.1);
-        if let Some(layout) = self
-            .layouts
-            .get(&id)
-            .filter(|l| l.revealed_math == revealed && l.editing_rule == editing_rule)
-        {
+            && self
+                .edit_cursor
+                .is_some_and(|(row, col)| row == index && (1..line.len).contains(&col));
+        if let Some(layout) = self.layouts.get(&id).filter(|l| {
+            l.revealed_math == revealed
+                && l.editing_rule == editing_rule
+                && l.delimiters == delimiters
+        }) {
             self.tops_dirty |= self.heights[index] != layout.height;
             self.heights[index] = layout.height;
             return layout.clone();
         }
+        let active = line.with_delimiters(&delimiters);
         let layout = Arc::new(layout_line(
-            line,
+            &active,
             width,
             font,
             lh,
             theme,
             revealed,
+            delimiters,
             editing_rule,
             window,
         ));
@@ -538,6 +543,7 @@ fn layout_line(
     lh: f32,
     theme: &ThemeColors,
     revealed_math: Option<usize>,
+    delimiters: Vec<(usize, char)>,
     editing_rule: bool,
     window: &Window,
 ) -> Layout {
@@ -587,6 +593,12 @@ fn layout_line(
             let mut end = start;
             let mut last_break = None;
             while end < glyphs.len() {
+                if glyphs[end].display_math() {
+                    if end == start {
+                        end += 1;
+                    }
+                    break;
+                }
                 if glyphs[end].is_newline() {
                     end += 1;
                     break;
@@ -626,7 +638,7 @@ fn layout_line(
                 if filled < range.end {
                     positions[filled - a..range.end - a].fill(x);
                 }
-                if matches!(glyph, Atom::Formula(..)) {
+                if glyph.math().is_some() {
                     for col in range.clone() {
                         positions[col - a] = x
                             + (shaped.positions[i + 1] - x) * (col - range.start) as f32
@@ -638,10 +650,12 @@ fn layout_line(
             let height = row_height.max(shaped.ascent + shaped.descent);
             let slack = (available - shaped.width()).max(0.);
             use zmark_core::live::Alignment;
+            let display = matches!(slice, [atom] if atom.display_math());
+            let padding = if display { font_size * 0.35 } else { 0. };
             let align = match line.alignments.get(cell) {
                 Some(Alignment::Right) => slack,
                 Some(Alignment::Center) => slack * 0.5,
-                _ if matches!(slice, [Atom::Formula(span, ..) ] if span.display) => slack * 0.5,
+                _ if display => slack * 0.5,
                 _ => 0.,
             };
             let x = inset + cell as f32 * cell_width + if table { 10. } else { 0. } + align;
@@ -651,12 +665,12 @@ fn layout_line(
                 source: a..b,
                 positions: Arc::new(positions),
                 x,
-                y: top + y,
+                y: top + y + padding,
                 width: available - align,
                 height,
                 ink_center_y,
             });
-            y += height;
+            y += height + 2. * padding;
             if end >= glyphs.len() {
                 break;
             }
@@ -697,6 +711,7 @@ fn layout_line(
         rows,
         height,
         revealed_math,
+        delimiters,
         editing_rule,
     }
 }
@@ -960,7 +975,10 @@ impl WorkspaceView {
         let row = rows
             .iter()
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-        let line = self.live_line(row.visual.physical_line_idx)?;
+        let physical = row.visual.physical_line_idx;
+        let base = self.live_line(physical)?;
+        let line =
+            base.with_delimiters(&base.revealed_delimiters(physical, self.live_editor.edit_cursor));
         let x = f32::from(position.x - row.bounds.left());
         let stops: Vec<usize> = line
             .stops()
@@ -990,6 +1008,8 @@ impl WorkspaceView {
         let Some(projected) = self.live_editor.lines.get(line).cloned() else {
             return false;
         };
+        let delimiters = projected.revealed_delimiters(line, Some((line, col)));
+        let projected = projected.with_delimiters(&delimiters);
         let stops = projected.stops();
         let count = self.state.editor.lines.len();
         let mut target = None;
@@ -1115,6 +1135,31 @@ impl WorkspaceView {
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
                 let trimmed = raw.trim_start();
+                if !shift
+                    && projected.math_block_opener
+                    && raw.trim_end() == "$$"
+                    && col == self.state.editor.line_len(line)
+                {
+                    let eol = if self.state.editor.lines.iter().any(|s| s.ends_with('\r')) {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
+                    let next_is_closer = self
+                        .state
+                        .editor
+                        .lines
+                        .get(line + 1)
+                        .is_some_and(|s| s.trim_end_matches('\r') == "$$");
+                    let insertion = if next_is_closer {
+                        eol.to_owned()
+                    } else {
+                        format!("{eol}{eol}$$")
+                    };
+                    self.state.editor.insert_text(&insertion);
+                    self.state.editor.set_cursor(line + 1, 0);
+                    return true;
+                }
                 let prefix = if projected.task.is_some() {
                     Some(format!("{indent}- [ ] "))
                 } else if projected.bullet.as_deref() == Some("•") {
@@ -1198,7 +1243,9 @@ impl WorkspaceView {
         );
         if self.source_composition.is_none() && self.state.editor.selection().is_none() {
             let (line, col) = self.state.editor.cursor();
-            if let Some(stops) = self.live_line(line).map(LiveLine::stops) {
+            if let Some(projected) = self.live_line(line) {
+                let markers = projected.revealed_delimiters(line, Some((line, col)));
+                let stops = projected.with_delimiters(&markers).stops();
                 if stops.binary_search(&col).is_err() {
                     if let Some(next) = stops.into_iter().find(|c| *c >= col) {
                         self.state.editor.set_cursor(line, next);
@@ -1207,7 +1254,10 @@ impl WorkspaceView {
             }
         }
         let cursor = self.source_display_cursor();
-        self.live_editor.edit_cursor = cursor;
+        self.live_editor.edit_cursor = (window.is_window_active()
+            && self.focus_handle.is_focused(window)
+            && self.state.editor.selection().is_none())
+        .then_some(cursor);
         let identity = (self.state.editor.revision, cursor.0, cursor.1);
         let reveal = self.live_editor.reveal
             || self

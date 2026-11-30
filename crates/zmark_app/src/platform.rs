@@ -4,6 +4,8 @@
 //! hardcoding macOS font names or window-chrome geometry. Nothing here changes
 //! macOS behaviour.
 
+pub mod emphasis;
+
 use gpui::{point, px, TitlebarOptions, WindowDecorations};
 
 /// GPUI resolves one family per request and maps this alias on each platform.

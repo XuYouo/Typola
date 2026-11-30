@@ -72,13 +72,23 @@ impl Formula {
 pub(super) enum Atom<'a> {
     Text(&'a Glyph),
     Formula(&'a MathSpan, Arc<Formula>, f32),
+    MathLabel(&'a MathSpan),
 }
 impl Atom<'_> {
     pub(super) fn source(&self) -> &Range<usize> {
         match self {
             Self::Text(g) => &g.source,
-            Self::Formula(s, ..) => &s.source,
+            Self::Formula(s, ..) | Self::MathLabel(s) => &s.source,
         }
+    }
+    pub(super) fn math(&self) -> Option<&MathSpan> {
+        match self {
+            Self::Formula(span, ..) | Self::MathLabel(span) => Some(span),
+            Self::Text(_) => None,
+        }
+    }
+    pub(super) fn display_math(&self) -> bool {
+        self.math().is_some_and(|m| m.display)
     }
     pub(super) fn is_newline(&self) -> bool {
         matches!(self, Self::Text(g) if g.text == "\n")
@@ -86,6 +96,26 @@ impl Atom<'_> {
     pub(super) fn is_space(&self) -> bool {
         matches!(self, Self::Text(g) if g.text.chars().all(char::is_whitespace))
     }
+}
+
+// Math fonts commonly omit CJK faces. A plain CJK label needs the same
+// upright, language-aware fallback as the surrounding text. TeX uses the math engine.
+fn native_math_label(tex: &str) -> bool {
+    let mut has_letter = false;
+    tex.trim().chars().all(|c| match c as u32 {
+        0x3400..=0x4dbf
+        | 0x4e00..=0x9fff
+        | 0xf900..=0xfaff
+        | 0x20000..=0x323af
+        | 0x3041..=0x309f
+        | 0x30a1..=0x30ff
+        | 0xac00..=0xd7a3 => {
+            has_letter = true;
+            true
+        }
+        0x3000..=0x303f | 0xff01..=0xff0f | 0xff1a..=0xff20 => true,
+        _ => c == ' ',
+    }) && has_letter
 }
 
 pub(super) fn atoms(
@@ -100,21 +130,28 @@ pub(super) fn atoms(
         if Some(i) == revealed {
             continue;
         }
-        let Some(picture) = Formula::load(span) else {
-            continue;
-        };
-        // An over-wide equation can shrink to the column. Keep extremely wide
-        // or tall input as wrapping TeX, where it can still be read and edited.
-        if picture.width * font > available * 2. || (picture.ascent + picture.descent) * font > 700.
+        let atom = if (span.display && span.tex.trim().is_empty())
+            || (native_math_label(&span.tex)
+                && span.tex.trim().chars().count() as f32 * font <= available)
         {
-            continue;
-        }
+            Atom::MathLabel(span)
+        } else {
+            let Some(picture) = Formula::load(span) else {
+                continue;
+            };
+            if picture.width * font > available * 2.
+                || (picture.ascent + picture.descent) * font > 700.
+            {
+                continue;
+            }
+            let em = font.min(available / picture.width);
+            Atom::Formula(span, picture, em)
+        };
         let before = rest.partition_point(|g| g.source.end <= span.source.start);
         result.extend(rest[..before].iter().map(Atom::Text));
         rest = &rest[before..];
         if span.lines_before == 0 {
-            let em = font.min(available / picture.width);
-            result.push(Atom::Formula(span, picture, em));
+            result.push(atom);
         }
         rest = &rest[rest.partition_point(|g| g.source.start < span.source.end)..];
     }
@@ -125,6 +162,7 @@ pub(super) fn atoms(
 enum Ink {
     Text {
         line: ShapedLine,
+        style: TextRun,
         slant: bool,
         thicken: bool,
     },
@@ -255,6 +293,25 @@ impl RichRow {
         while i < atoms.len() {
             let x = row.width();
             match &atoms[i] {
+                Atom::MathLabel(span) => {
+                    let text = span.tex.trim();
+                    let run = text_run(&InlineStyle::default(), kind, text.len(), theme);
+                    let shaped = window.text_system().shape_line(
+                        text.to_owned().into(),
+                        px(font),
+                        std::slice::from_ref(&run),
+                        None,
+                    );
+                    row.positions.push(
+                        x + if text.is_empty() {
+                            font
+                        } else {
+                            f32::from(shaped.width)
+                        },
+                    );
+                    row.add_text(shaped, run, 0., x, window);
+                    i += 1;
+                }
                 Atom::Formula(_, p, em) => {
                     let width = p.width * em;
                     row.push(Piece {
@@ -363,6 +420,7 @@ impl RichRow {
                 rise,
                 ink: Ink::Text {
                     line,
+                    style: run.clone(),
                     slant,
                     thicken,
                 },
@@ -467,49 +525,22 @@ impl RichRow {
                 }
                 Ink::Text {
                     line,
+                    style,
                     slant,
                     thicken,
                 } => {
-                    let mut draw = |shift: Point<Pixels>, w: &mut Window| {
-                        let pos = origin + shift;
-                        let _ = line.paint(pos, px(height), TextAlign::Left, None, w, cx);
-                        if *thicken {
-                            let _ = line.paint(
-                                pos + point(line.font_size * 0.045, px(0.)),
-                                px(height),
-                                TextAlign::Left,
-                                None,
-                                w,
-                                cx,
-                            );
-                        }
-                    };
-                    if !slant {
-                        draw(Point::default(), window);
-                        continue;
-                    }
-                    // GPUI has no glyph transform. Translate horizontal bands by
-                    // device-pixel increments to shear the native hinted outlines.
-                    // Keep advances and the baseline identical to the shaped text.
-                    let scale = window.scale_factor();
-                    let margin = f32::from(line.font_size) * 0.2;
-                    let clip = window.content_mask().bounds;
-                    let mut top = -margin;
-                    while top < height + margin {
-                        let bottom = (top + 1. / (0.20 * scale)).min(height + margin);
-                        let shift =
-                            ((p.ascent - (top + bottom) * 0.5) * 0.20 * scale).round() / scale;
-                        let band = Bounds::new(
-                            point(clip.left(), origin.y + px(top)),
-                            size(clip.size.width, px(bottom - top)),
-                        )
-                        .intersect(&clip);
-                        if !band.is_empty() {
-                            window.with_content_mask(Some(ContentMask { bounds: band }), |w| {
-                                draw(point(px(shift), px(0.)), w)
-                            });
-                        }
-                        top = bottom;
+                    if *slant || *thicken {
+                        crate::platform::emphasis::paint(
+                            line,
+                            origin + point(px(0.), px(p.ascent)),
+                            style,
+                            *slant,
+                            *thicken,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        let _ = line.paint(origin, px(height), TextAlign::Left, None, window, cx);
                     }
                 }
             }
@@ -544,6 +575,16 @@ mod tests {
                     assert!(run.underline.is_some());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_plain_cjk_math_labels_use_the_body_font() {
+        for tex in ["你好", "  日本語！  ", "안녕하세요"] {
+            assert!(native_math_label(tex));
+        }
+        for tex in ["", "x", "中+x", r"\frac{一}{二}", "一\n二"] {
+            assert!(!native_math_label(tex));
         }
     }
 

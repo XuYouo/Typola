@@ -99,3 +99,54 @@ fn table_alignment_and_literal_code_follow_the_parser() {
     assert_eq!(lines[3].kind, LineKind::Fence);
     assert!(project("****")[0].stops().contains(&2));
 }
+
+#[test]
+fn caret_reveals_only_the_emphasis_being_edited() {
+    let lines = project("*你好*吗 **粗体**");
+    let line = &lines[0];
+    let active = |col| visible(&line.with_delimiters(&line.revealed_delimiters(0, Some((0, col)))));
+    assert_eq!(active(0), "你好吗 粗体");
+    assert_eq!(active(2), "*你好*吗 粗体");
+    assert_eq!(active(4), "你好吗 粗体");
+    assert_eq!(active(8), "你好吗 **粗体**");
+    assert_eq!(active(line.len), "你好吗 粗体");
+
+    let nested = project("***甲\n乙***");
+    for (row, expected) in ["***甲", "乙***"].into_iter().enumerate() {
+        let line = &nested[row];
+        let markers = line.revealed_delimiters(row, Some((1, 0)));
+        assert_eq!(visible(&line.with_delimiters(&markers)), expected);
+    }
+    let code = project(r"`*原样*` \*原样\*");
+    assert!(code[0].emphasis.is_empty());
+}
+
+#[test]
+fn display_fences_preserve_tex_across_markdown_and_blank_lines() {
+    let text = "正文\r\n$$\r\na_b\r\n\r\n# text\r\n$$\r\n后文";
+    let lines = project(text);
+    let m = &lines[1].math[0];
+    assert_eq!(m.tex.as_ref(), "a_b\r\n\r\n# text");
+    assert!(m.display);
+    assert_eq!(m.lines_after, 4);
+    assert_eq!(lines[4].kind, LineKind::Text);
+    assert_eq!(lines[5].math[0].source, 0..2);
+    let raw: Vec<_> = text.split('\n').map(str::to_string).collect();
+    let chunked: Vec<_> = chunk_ranges(&raw)
+        .into_iter()
+        .flat_map(|r| project_fragment(&raw[r.clone()].join("\n"), r.start == 0))
+        .collect();
+    assert_eq!(chunked, lines);
+    let code = project("```md\n$$\n\n$$\n```");
+    assert!(code
+        .iter()
+        .all(|l| l.math.is_empty() && !l.math_block_opener));
+    let html = project("<pre>\n$$\n\n$$\n</pre>");
+    assert!(html
+        .iter()
+        .all(|l| l.math.is_empty() && !l.math_block_opener));
+    assert!(project("$$")[0].math_block_opener);
+    let empty = project("$$\n\n$$");
+    assert_eq!(empty[1].math[0].tex.as_ref(), "");
+    assert!(project("价格 $5–$10")[0].math.is_empty());
+}
