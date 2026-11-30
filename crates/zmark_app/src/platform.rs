@@ -6,22 +6,16 @@
 
 use gpui::{point, px, TitlebarOptions, WindowDecorations};
 
-/// Default UI (proportional) font family list understood by the platform text system.
-pub const DEFAULT_UI_FONT: &str = if cfg!(target_os = "macos") {
-    "ui-sans-serif, system-ui"
-} else if cfg!(target_os = "windows") {
-    "Segoe UI"
-} else {
-    "Noto Sans, Cantarell, DejaVu Sans"
-};
+/// GPUI resolves one family per request and maps this alias on each platform.
+pub const DEFAULT_UI_FONT: &str = ".SystemUIFont";
 
-/// Default monospace font family list understood by the platform text system.
+/// Default monospace font family understood by the platform text system.
 pub const DEFAULT_MONO_FONT: &str = if cfg!(target_os = "macos") {
-    "ui-monospace"
+    "Menlo"
 } else if cfg!(target_os = "windows") {
-    "Cascadia Mono, Consolas"
+    "Consolas"
 } else {
-    "JetBrains Mono, DejaVu Sans Mono, monospace"
+    "DejaVu Sans Mono"
 };
 
 struct FontState {
@@ -259,7 +253,7 @@ mod tests {
         {
             assert_eq!(LEADING_WINDOW_CONTROL_INSET, 76.0);
             assert_eq!(TRAILING_WINDOW_CONTROL_INSET, 5.0);
-            assert!(DEFAULT_UI_FONT.contains("system-ui"));
+            assert_eq!(DEFAULT_UI_FONT, ".SystemUIFont");
         }
         #[cfg(not(target_os = "macos"))]
         {

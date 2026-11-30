@@ -31,6 +31,7 @@ serde_json = "1.0"
 hex = "0.4"
 futures = "0.3"
 irosashi = { version = "=0.3.2", default-features = false }
+leaf-math = "=0.5.0"
 
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1", default-features = false }

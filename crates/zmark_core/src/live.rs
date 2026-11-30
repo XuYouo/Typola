@@ -1,16 +1,41 @@
 //! A lossless editing projection. All ranges are character offsets in the original
 //! Markdown, so presentation never rewrites a document or owns an undo history.
+pub use pulldown_cmark::Alignment;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct InlineStyle {
+    pub script: Script,
+    pub underline: bool,
+    pub mark: bool,
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
     pub code: bool,
-    pub link: Option<String>,
+    pub link: Option<Arc<str>>,
     pub syntax: Option<crate::syntax::SyntaxRole>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Script {
+    #[default]
+    Normal,
+    Super,
+    Sub,
+}
+
+/// The local slice of a formula, including delimiters. The other lines of
+/// a multiline expression share its TeX and identify the same editing range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MathSpan {
+    pub source: Range<usize>,
+    pub tex: Arc<str>,
+    pub display: bool,
+    pub lines_before: usize,
+    pub lines_after: usize,
+    pub first_col: usize,
+    pub last_col: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,15 +60,19 @@ pub enum LineKind {
     Toc,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveLine {
     pub len: usize,
     pub glyphs: Vec<Glyph>,
     pub kind: LineKind,
     pub quote: bool,
+    pub quote_depth: usize,
     pub bullet: Option<String>,
     pub task: Option<(Range<usize>, bool)>,
     pub cells: Vec<Range<usize>>,
+    pub alignments: Arc<[Alignment]>,
+    pub math: Vec<MathSpan>,
+    pub fence_lines: usize,
     pub images: Vec<String>,
     pub diagram: Option<Arc<str>>,
     pub indent: usize,
@@ -75,10 +104,125 @@ fn char_at(text: &str, byte: usize) -> usize {
     text[..byte.min(text.len())].chars().count()
 }
 
+fn options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_MATH
+        | Options::ENABLE_GFM
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_DEFINITION_LIST
+        | Options::ENABLE_HEADING_ATTRIBUTES
+        | Options::ENABLE_SUPERSCRIPT
+        | Options::ENABLE_SUBSCRIPT
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HtmlStyle {
+    Bold,
+    Italic,
+    Strike,
+    Underline,
+    Mark,
+    Code,
+    Sup,
+    Sub,
+}
+
+impl HtmlStyle {
+    fn parse(tag: &str) -> Option<Self> {
+        Some(match tag {
+            "b" | "strong" => Self::Bold,
+            "i" | "em" => Self::Italic,
+            "s" | "del" | "strike" => Self::Strike,
+            "u" | "ins" => Self::Underline,
+            "mark" => Self::Mark,
+            "code" | "kbd" => Self::Code,
+            "sup" => Self::Sup,
+            "sub" => Self::Sub,
+            _ => return None,
+        })
+    }
+
+    fn apply(self, style: &mut InlineStyle) {
+        match self {
+            Self::Bold => style.bold = true,
+            Self::Italic => style.italic = true,
+            Self::Strike => style.strike = true,
+            Self::Underline => style.underline = true,
+            Self::Mark => style.mark = true,
+            Self::Code => style.code = true,
+            Self::Sup => style.script = Script::Super,
+            Self::Sub => style.script = Script::Sub,
+        }
+    }
+}
+
+fn front_matter_end(lines: &[impl AsRef<str>]) -> Option<usize> {
+    let marker = lines.first()?.as_ref().trim_end();
+    if !matches!(marker, "---" | "+++") {
+        return None;
+    }
+    let closing = lines[1..].iter().position(|line| {
+        let line = line.as_ref().trim_end();
+        line == marker || (marker == "---" && line == "...")
+    })? + 1;
+    // A document may also start with two thematic breaks around prose.
+    // Treat it as metadata only when the enclosed lines introduce fields.
+    let field = lines[1..closing]
+        .iter()
+        .map(|s| s.as_ref().trim())
+        .find(|s| !s.is_empty() && !s.starts_with('#'))?;
+    let metadata = if marker == "---" {
+        field.split_once(':').is_some_and(|(key, value)| {
+            !key.is_empty() && (value.is_empty() || value.starts_with(char::is_whitespace))
+        })
+    } else {
+        field.contains('=') || field.starts_with('[')
+    };
+    metadata.then_some(closing + 1)
+}
+
 /// Parse a structural chunk (a paragraph, list, table or complete code fence).
 /// Offset events also handle escaped punctuation, entities and nested emphasis.
 pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
+    project_fragment(text, true)
+}
+
+pub fn project_fragment(text: &str, document_start: bool) -> Vec<Arc<LiveLine>> {
     let raw: Vec<&str> = text.split('\n').collect();
+    if document_start {
+        if let Some(end) = front_matter_end(&raw) {
+            let mut lines: Vec<_> = raw[..end]
+                .iter()
+                .map(|line| {
+                    Arc::new(LiveLine {
+                        len: line.chars().count(),
+                        kind: LineKind::Code,
+                        glyphs: line
+                            .trim_end_matches('\r')
+                            .chars()
+                            .enumerate()
+                            .map(|(i, c)| Glyph {
+                                text: c.to_string(),
+                                source: i..i + 1,
+                                style: InlineStyle {
+                                    code: true,
+                                    ..Default::default()
+                                },
+                            })
+                            .collect(),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            if end < raw.len() {
+                let byte: usize = raw[..end].iter().map(|line| line.len() + 1).sum();
+                lines.extend(project_fragment(&text[byte..], false));
+            }
+            return lines;
+        }
+    }
     let mut starts = Vec::with_capacity(raw.len());
     let mut byte = 0;
     let mut lines: Vec<LiveLine> = raw
@@ -96,23 +240,60 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
     let at = |offset: usize| starts.partition_point(|s| *s <= offset).saturating_sub(1);
     let mut style = InlineStyle::default();
     let mut styles = Vec::new();
+    let mut literal_html = vec![false; raw.len()];
     let mut lists = Vec::new();
     let mut table = None;
-    for (event, range) in Parser::new_ext(
-        text,
-        Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_TABLES,
-    )
-    .into_offset_iter()
-    {
+    let mut fenced = None;
+    let mut links = linkify::LinkFinder::new();
+    links.url_must_have_scheme(false);
+    let mut html_styles: Vec<(String, HtmlStyle)> = Vec::new();
+    let parser = Parser::new_ext(text, options());
+    // Reference definitions have a source span but produce no visible events.
+    for (_, def) in parser.reference_definitions().iter() {
+        append_text(
+            &mut lines,
+            &raw,
+            &starts,
+            text,
+            def.span.clone(),
+            &text[def.span.clone()],
+            &InlineStyle {
+                code: true,
+                ..Default::default()
+            },
+        );
+    }
+    for (event, range) in parser.into_offset_iter() {
         let first = at(range.start);
-        let last = at(range.end.saturating_sub(1));
+        let last = at(range.end.saturating_sub(1)).max(first);
+        let mut ink = style.clone();
+        for (_, tag) in &html_styles {
+            tag.apply(&mut ink);
+        }
         match event {
+            Event::Start(Tag::HtmlBlock) => literal_html[first..=last].fill(true),
             Event::Start(Tag::Heading { level, .. }) => {
-                lines[first].kind = LineKind::Heading(level as u8)
+                lines[first].kind = LineKind::Heading(level as u8);
             }
-            Event::Start(Tag::BlockQuote(_)) => {
+            Event::Start(Tag::BlockQuote(kind)) => {
+                if let Some(kind) = kind {
+                    let source = raw[first];
+                    if let Some(start) = source.find("[!") {
+                        if let Some(end) = source[start..].find(']') {
+                            lines[first].glyphs.push(Glyph {
+                                text: format!("{kind:?}"),
+                                source: char_at(source, start)..char_at(source, start + end + 1),
+                                style: InlineStyle {
+                                    bold: true,
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                    }
+                }
                 for line in &mut lines[first..=last] {
                     line.quote = true;
+                    line.quote_depth += 1;
                 }
             }
             Event::Start(Tag::List(n)) => lists.push(n),
@@ -141,44 +322,65 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
                 for line in &mut lines[first..=last] {
                     line.kind = LineKind::Code;
                 }
-                if raw[first].trim_start().starts_with(['`', '~']) {
+                if let pulldown_cmark::CodeBlockKind::Fenced(info) = kind {
+                    let marker = text.as_bytes()[range.start];
+                    let count = text.as_bytes()[range.start..]
+                        .iter()
+                        .take_while(|c| **c == marker)
+                        .count();
+                    lines[first].fence_lines = last - first + 1;
                     lines[first].kind = LineKind::Fence;
-                    if last > first && raw[last].trim_start().starts_with(['`', '~']) {
+                    let meta = range.start + count..starts[first] + raw[first].len();
+                    let value = &text[meta.clone()];
+                    append_text(&mut lines, &raw, &starts, text, meta, value, &ink);
+                    fenced = Some((marker, count, info.trim().eq_ignore_ascii_case("mermaid")));
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((marker, count, mermaid)) = fenced.take() {
+                    let tail = raw[last]
+                        .trim_end()
+                        .trim_start_matches(|c: char| c.is_whitespace() || c == '>');
+                    let closed = last > first
+                        && lines[last].glyphs.is_empty()
+                        && tail.len() >= count
+                        && tail.bytes().all(|c| c == marker);
+                    let end = last + usize::from(!closed);
+                    if closed {
                         lines[last].kind = LineKind::Fence;
                     }
-                }
-                if let pulldown_cmark::CodeBlockKind::Fenced(info) = kind {
-                    if info.trim().eq_ignore_ascii_case("mermaid") {
-                        let end = if lines[last].kind == LineKind::Fence {
-                            last
-                        } else {
-                            last + 1
-                        };
-                        if first < end {
-                            lines[last].diagram = Some(Arc::from(raw[first + 1..end].join("\n")));
-                        }
+                    if mermaid && first + 1 < end {
+                        let body = lines[first + 1..end]
+                            .iter()
+                            .map(|l| l.glyphs.iter().map(|g| g.text.as_str()).collect::<String>())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        lines[last].diagram = Some(Arc::from(body));
                     }
                 }
             }
-            Event::Start(Tag::Table(_)) => {
+            Event::Start(Tag::Table(alignments)) => {
+                let alignments: Arc<[_]> = alignments.into();
                 table = Some(first);
                 for line in &mut lines[first..=last] {
                     line.kind = LineKind::Table { header: false };
+                    line.alignments = alignments.clone();
                 }
                 if first < last {
                     lines[first + 1].kind = LineKind::TableSeparator;
                 }
             }
             Event::End(TagEnd::Table) => table = None,
-            Event::Start(Tag::TableHead) => lines[first].kind = LineKind::Table { header: true },
+            Event::Start(Tag::TableHead) => {
+                table = Some(first);
+                lines[first].kind = LineKind::Table { header: true };
+            }
+            Event::Start(Tag::TableRow) => table = Some(first),
             Event::Start(Tag::TableCell) => {
-                if table.is_some() {
-                    lines[first].cells.push(
-                        char_at(raw[first], range.start - starts[first])
-                            ..char_at(
-                                raw[first],
-                                (range.end - starts[first]).min(raw[first].len()),
-                            ),
+                if let Some(row) = table {
+                    lines[row].cells.push(
+                        char_at(raw[row], (range.start - starts[row]).min(raw[row].len()))
+                            ..char_at(raw[row], (range.end - starts[row]).min(raw[row].len())),
                     );
                 }
             }
@@ -186,15 +388,20 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
                 tag @ (Tag::Strong
                 | Tag::Emphasis
                 | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::DefinitionListTitle
                 | Tag::Link { .. }
                 | Tag::Image { .. }),
             ) => {
                 styles.push(style.clone());
                 match tag {
-                    Tag::Strong => style.bold = true,
+                    Tag::Strong | Tag::DefinitionListTitle => style.bold = true,
                     Tag::Emphasis => style.italic = true,
+                    Tag::Superscript => style.script = Script::Super,
+                    Tag::Subscript => style.script = Script::Sub,
                     Tag::Strikethrough => style.strike = true,
-                    Tag::Link { dest_url, .. } => style.link = Some(dest_url.to_string()),
+                    Tag::Link { dest_url, .. } => style.link = Some(Arc::from(dest_url.as_ref())),
                     Tag::Image { dest_url, .. } => lines[first].images.push(dest_url.to_string()),
                     _ => {}
                 }
@@ -203,32 +410,184 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
                 TagEnd::Strong
                 | TagEnd::Emphasis
                 | TagEnd::Strikethrough
+                | TagEnd::Superscript
+                | TagEnd::Subscript
+                | TagEnd::DefinitionListTitle
                 | TagEnd::Link
                 | TagEnd::Image,
             ) => {
                 style = styles.pop().unwrap_or_default();
             }
-            Event::InlineHtml(value)
-                if matches!(
-                    value.trim().to_ascii_lowercase().as_str(),
-                    "<br>" | "<br/>" | "<br />"
-                ) =>
-            {
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell,
+            ) => html_styles.clear(),
+            Event::Start(Tag::DefinitionListDefinition) => {
+                for line in &mut lines[first..=last] {
+                    line.indent += 1;
+                }
+            }
+            Event::Start(Tag::FootnoteDefinition(name)) => {
+                if let Some(end) = text[range.clone()].find("]:") {
+                    let a = char_at(raw[first], range.start - starts[first]);
+                    let b = char_at(
+                        raw[first],
+                        (range.start - starts[first] + end + 2).min(raw[first].len()),
+                    );
+                    lines[first].glyphs.push(Glyph {
+                        text: format!("[{name}] "),
+                        source: a..b,
+                        style: InlineStyle {
+                            bold: true,
+                            ..Default::default()
+                        },
+                    });
+                }
+            }
+            Event::FootnoteReference(name) => {
+                ink.script = Script::Super;
                 let a = char_at(raw[first], range.start - starts[first]);
-                let b = char_at(raw[first], range.end - starts[first]);
+                let b = char_at(
+                    raw[first],
+                    (range.end - starts[first]).min(raw[first].len()),
+                );
                 lines[first].glyphs.push(Glyph {
-                    text: "\n".into(),
+                    text: format!("[{name}]"),
                     source: a..b,
-                    style: style.clone(),
+                    style: ink,
                 });
             }
-            Event::Text(value) | Event::Html(value) | Event::InlineHtml(value) => {
-                append_text(&mut lines, &raw, &starts, text, range, &value, &style);
+            Event::InlineHtml(value) => {
+                let tag = value.trim().to_ascii_lowercase();
+                let inner = tag.trim_start_matches('<').trim_end_matches('>');
+                if matches!(inner, "br" | "br/" | "br /") {
+                    let a = char_at(raw[first], range.start - starts[first]);
+                    let b = char_at(raw[first], range.end - starts[first]);
+                    lines[first].glyphs.push(Glyph {
+                        text: "\n".into(),
+                        source: a..b,
+                        style: ink,
+                    });
+                } else if let Some(style) = HtmlStyle::parse(inner) {
+                    html_styles.push((inner.to_owned(), style));
+                } else if let Some(i) = inner
+                    .strip_prefix('/')
+                    .and_then(|name| html_styles.iter().rposition(|(open, _)| open == name))
+                {
+                    html_styles.remove(i);
+                } else {
+                    append_text(&mut lines, &raw, &starts, text, range, &value, &ink);
+                }
+            }
+            Event::Text(value)
+                if !ink.code
+                    && ink.link.is_none()
+                    && lines[first].kind != LineKind::Code
+                    && text[range.clone()] == *value
+                    && (value.contains('.') || value.contains('@')) =>
+            {
+                let mut offset = range.start;
+                for link in links.links(&value) {
+                    let label = link.as_str();
+                    let url: Arc<str> = if *link.kind() == linkify::LinkKind::Email {
+                        format!("mailto:{label}").into()
+                    } else if label
+                        .get(..4)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+                    {
+                        format!("http://{label}").into()
+                    } else if label.starts_with("http://") || label.starts_with("https://") {
+                        label.into()
+                    } else {
+                        continue;
+                    };
+                    let link_start = range.start + link.start();
+                    let link_end = range.start + link.end();
+                    append_text(
+                        &mut lines,
+                        &raw,
+                        &starts,
+                        text,
+                        offset..link_start,
+                        &text[offset..link_start],
+                        &ink,
+                    );
+                    let mut linked = ink.clone();
+                    linked.link = Some(url);
+                    append_text(
+                        &mut lines,
+                        &raw,
+                        &starts,
+                        text,
+                        link_start..link_end,
+                        label,
+                        &linked,
+                    );
+                    offset = link_end;
+                }
+                append_text(
+                    &mut lines,
+                    &raw,
+                    &starts,
+                    text,
+                    offset..range.end,
+                    &text[offset..range.end],
+                    &ink,
+                );
+            }
+            Event::Text(value) | Event::Html(value) => {
+                append_text(&mut lines, &raw, &starts, text, range, &value, &ink);
             }
             Event::Code(value) => {
-                let mut code = style.clone();
-                code.code = true;
-                append_text(&mut lines, &raw, &starts, text, range, &value, &code);
+                ink.code = true;
+                if first == last {
+                    append_text(&mut lines, &raw, &starts, text, range, &value, &ink);
+                } else {
+                    // The editor has a row per source line. Keep every code character
+                    // on its own row even when the parser normalizes newlines to spaces.
+                    let source = &text[range.clone()];
+                    let delimiter = source.bytes().take_while(|b| *b == 96).count();
+                    let body = range.start + delimiter..range.end - delimiter;
+                    append_text(
+                        &mut lines,
+                        &raw,
+                        &starts,
+                        text,
+                        body.clone(),
+                        &text[body],
+                        &ink,
+                    );
+                }
+            }
+            Event::InlineMath(ref tex) | Event::DisplayMath(ref tex) => {
+                let display = matches!(event, Event::DisplayMath(_));
+                let tex: Arc<str> = Arc::from(tex.as_ref());
+                let first_col = char_at(raw[first], range.start - starts[first]);
+                let last_col = char_at(raw[last], (range.end - starts[last]).min(raw[last].len()));
+                for n in first..=last {
+                    let line = &mut lines[n];
+                    line.math.push(MathSpan {
+                        source: (if n == first { first_col } else { 0 })..(if n == last {
+                            last_col
+                        } else {
+                            line.len
+                        }),
+                        tex: tex.clone(),
+                        display,
+                        lines_before: n - first,
+                        lines_after: last - n,
+                        first_col,
+                        last_col,
+                    });
+                }
+                append_text(
+                    &mut lines,
+                    &raw,
+                    &starts,
+                    text,
+                    range.clone(),
+                    &text[range],
+                    &ink,
+                );
             }
             Event::Rule => lines[first].kind = LineKind::Rule,
             _ => {}
@@ -237,7 +596,14 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
     // Preserve code whitespace (including blank lines) and make fence metadata
     // editable. Markdown delimiters in prose remain presentation-only.
     for (index, line) in lines.iter_mut().enumerate() {
-        if raw[index].trim().eq_ignore_ascii_case("[toc]") {
+        if !line.glyphs.is_sorted_by_key(|g| g.source.start) {
+            line.glyphs.sort_by_key(|g| g.source.start);
+        }
+        if !literal_html[index]
+            && line.kind == LineKind::Text
+            && line.math.is_empty()
+            && raw[index].trim().eq_ignore_ascii_case("[toc]")
+        {
             line.kind = LineKind::Toc;
             line.glyphs = vec![Glyph {
                 text: "Contents".into(),
@@ -251,26 +617,37 @@ pub fn project(text: &str) -> Vec<Arc<LiveLine>> {
         if matches!(line.kind, LineKind::Text | LineKind::Heading(_)) {
             preserve_edge_spaces(raw[index], line);
         }
-        if matches!(line.kind, LineKind::Code | LineKind::Fence) {
-            let prefix = if line.kind == LineKind::Fence {
+        if line.kind == LineKind::Code && !line.quote && raw[index].starts_with([' ', '\t']) {
+            let leading = raw[index]
+                .chars()
+                .take_while(|c| matches!(c, ' ' | '\t'))
+                .count();
+            let missing = leading.min(line.content_start());
+            line.glyphs.splice(
+                0..0,
                 raw[index]
                     .chars()
-                    .take_while(|c| c.is_whitespace() || matches!(*c, '`' | '~'))
-                    .count()
-            } else {
-                0
-            };
+                    .take(missing)
+                    .enumerate()
+                    .map(|(i, c)| Glyph {
+                        source: i..i + 1,
+                        text: c.to_string(),
+                        style: InlineStyle {
+                            code: true,
+                            ..Default::default()
+                        },
+                    }),
+            );
+            line.indent = 0;
+        }
+        if line.kind == LineKind::Rule {
             line.glyphs = raw[index]
                 .chars()
                 .enumerate()
-                .skip(prefix)
                 .map(|(i, c)| Glyph {
-                    text: c.to_string(),
                     source: i..i + 1,
-                    style: InlineStyle {
-                        code: true,
-                        ..Default::default()
-                    },
+                    text: c.to_string(),
+                    style: InlineStyle::default(),
                 })
                 .collect();
         }
@@ -323,7 +700,11 @@ fn append_text(
 ) {
     let slice = &source[range.clone()];
     // Code spans include delimiters in the parser's range; text normally doesn't.
-    if let Some(relative) = slice.find(rendered) {
+    if rendered.is_empty() {
+        return;
+    }
+    let entity = slice.starts_with('&') && slice.ends_with(';') && slice != rendered;
+    if let Some(relative) = slice.find(rendered).filter(|_| !entity) {
         let byte = range.start + relative;
         let mut index = starts.partition_point(|s| *s <= byte).saturating_sub(1);
         let mut col = char_at(raw[index], byte - starts[index]);
@@ -362,33 +743,57 @@ fn append_text(
     }
 }
 
-/// Blank lines delimit independently reusable chunks, except inside a code fence.
-/// Lists without blank lines, multiline emphasis and tables parse together.
+/// Let the parser decide where a top-level block ends. Loose lists, fenced
+/// blocks in quotes, multiline HTML and definitions can all cross blank lines.
 pub fn chunk_ranges(lines: &[String]) -> Vec<Range<usize>> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut fence: Option<(char, usize)> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
-        let count = marker.map_or(0, |m| trimmed.chars().take_while(|c| *c == m).count());
-        if let Some((m, n)) = fence {
-            if marker == Some(m) && count >= n && trimmed[count..].trim().is_empty() {
-                fence = None;
+    let Some(end) = front_matter_end(lines) else {
+        return body_chunks(lines);
+    };
+    let mut ranges = vec![0..end];
+    ranges.extend(
+        body_chunks(&lines[end..])
+            .into_iter()
+            .map(|r| end + r.start..end + r.end),
+    );
+    ranges
+}
+
+fn body_chunks(lines: &[String]) -> Vec<Range<usize>> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let text = lines.join("\n");
+    let parser = Parser::new_ext(&text, options());
+    if parser.reference_definitions().iter().next().is_some() || text.contains("[^") {
+        // These labels may affect a use anywhere, including before the definition.
+        return vec![0..lines.len()];
+    }
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let mut ranges = Vec::new();
+    let mut end = 0;
+    let mut depth = 0usize;
+    for (event, span) in parser.into_offset_iter() {
+        if depth == 0 {
+            let first = starts
+                .partition_point(|s| *s <= span.start)
+                .saturating_sub(1);
+            let last = starts.partition_point(|s| *s <= span.end.saturating_sub(1));
+            if first >= end {
+                ranges.extend((end..first).map(|n| n..n + 1));
+                ranges.push(first..last.max(first + 1));
+            } else if let Some(previous) = ranges.last_mut() {
+                previous.end = previous.end.max(last);
             }
-        } else if count >= 3 {
-            fence = marker.map(|m| (m, count));
+            end = ranges.last().unwrap().end;
         }
-        if line.trim().is_empty() && fence.is_none() {
-            if start < i {
-                chunks.push(start..i);
-            }
-            chunks.push(i..i + 1);
-            start = i + 1;
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
         }
     }
-    if start < lines.len() {
-        chunks.push(start..lines.len());
-    }
-    chunks
+    ranges.extend((end..lines.len()).map(|n| n..n + 1));
+    ranges
 }
