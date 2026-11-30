@@ -12,6 +12,38 @@ pub fn calculate_line_row_height(font_size: f32, line_height: f32) -> f32 {
 mod tokenizer;
 pub use tokenizer::{spans_to_code_tokens, tokenize_inline, tokenize_markdown_line, MarkdownToken, MarkdownTokenKind};
 
+pub(crate) const TEX_FONT_SIZE: f32 = 18.0;
+pub(crate) const TEX_LINE_HEIGHT: f32 = 1.5;
+
+pub(crate) fn tex_family(system: &WindowTextSystem) -> &'static str {
+    static FAMILY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let installed = system.all_font_names();
+        ["Maple Mono NF CN", "Menlo", "Monaco", "Consolas", "DejaVu Sans Mono"]
+            .into_iter().find(|name| installed.iter().any(|f| f.eq_ignore_ascii_case(name)))
+            .unwrap_or(crate::platform::DEFAULT_MONO_FONT)
+    })
+}
+
+fn tex_font(family: &'static str, style: crate::latex::highlight::TexStyle) -> Font {
+    static FEATURES: std::sync::OnceLock<FontFeatures> = std::sync::OnceLock::new();
+    let mut font = font(family);
+    font.features = FEATURES.get_or_init(|| FontFeatures(Arc::new(
+        ["liga", "calt"].into_iter().map(|tag| (tag.to_owned(), 1)).collect()
+    ))).clone();
+    if style.font.is_bold() { font.weight = FontWeight::BOLD; }
+    if style.font.is_italic() { font.style = FontStyle::Italic; }
+    font
+}
+
+pub(crate) fn tex_tokens(highlight: &crate::latex::highlight::Highlighted, row: usize, text: &str, family: &'static str) -> Vec<MarkdownToken> {
+    if let Some(runs) = highlight.runs(row, text) {
+        runs.map(|(text, style)| MarkdownToken { text: text.to_owned(), kind: MarkdownTokenKind::Tex(family, style) }).collect()
+    } else {
+        vec![MarkdownToken { text: text.to_owned(), kind: MarkdownTokenKind::Tex(family, Default::default()) }]
+    }
+}
+
 pub(crate) fn render_markdown_token_element(tok: &MarkdownToken, theme: &ThemeColors, selection: &[std::ops::Range<usize>]) -> impl IntoElement {
     let highlights: Vec<_> = selection.iter().map(|range| (
         char_index_to_byte_offset(&tok.text, range.start)..char_index_to_byte_offset(&tok.text, range.end),
@@ -19,6 +51,12 @@ pub(crate) fn render_markdown_token_element(tok: &MarkdownToken, theme: &ThemeCo
     )).collect();
     let mut el = div().child(StyledText::new(tok.text.clone()).with_highlights(highlights));
     match tok.kind {
+        MarkdownTokenKind::Tex(family, style) => {
+            el = el.font(tex_font(family, style)).flex_shrink_0()
+                .text_color(style.color.map(|c| rgb(c).into()).unwrap_or(theme.text_primary))
+                .when(style.font.is_underline(), |d| d.underline())
+                .when(style.font.is_strikethrough(), |d| d.line_through());
+        }
         MarkdownTokenKind::Keyword => {
             el = el.text_color(theme.syntax_keyword);
         }
@@ -122,10 +160,17 @@ pub const EDITOR_ROW_PADDING_X: f32 = 4.0;        // row px_1
 pub const EDITOR_GUTTER_MARGIN_RIGHT: f32 = 8.0;
 
 pub fn editor_gutter_width(text_system: &gpui::WindowTextSystem, line_count: usize, font_size: f32) -> f32 {
-    let digits = line_count.max(1).to_string().len();
+    gutter_measure(text_system, line_count.max(1).to_string().len(), font_size * 0.85, crate::platform::mono_font())
+}
+
+pub(crate) fn tex_gutter_width(system: &WindowTextSystem, count: usize) -> f32 {
+    gutter_measure(system, count.to_string().len().max(3), TEX_FONT_SIZE, tex_family(system))
+}
+
+fn gutter_measure(text_system: &WindowTextSystem, digits: usize, size: f32, family: &'static str) -> f32 {
     let text = "8".repeat(digits);
-    let run = gpui::TextRun { len: text.len(), font: gpui::font(crate::platform::mono_font()), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-    f32::from(text_system.shape_line(text.into(), gpui::px(font_size * 0.85), &[run], None).width).ceil() + 2.0
+    let run = gpui::TextRun { len: text.len(), font: gpui::font(family), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+    f32::from(text_system.shape_line(text.into(), gpui::px(size), &[run], None).width).ceil() + 2.0
 }
 
 /// Whether a visual line should render its gutter number.
@@ -165,7 +210,10 @@ pub fn token_char_positions(text_system: &gpui::WindowTextSystem, tokens: &[Mark
     let mut index = 0;
     let mut x = 0.0;
     for token in tokens {
-        let mut font = gpui::font(crate::platform::mono_font());
+        let mut font = match token.kind {
+            MarkdownTokenKind::Tex(family, style) => tex_font(family, style),
+            _ => gpui::font(crate::platform::mono_font()),
+        };
         if matches!(token.kind, MarkdownTokenKind::Bold | MarkdownTokenKind::HeadingText) { font.weight = FontWeight::BOLD; }
         let run = TextRun { len: token.text.len(), font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
         let shaped = text_system.shape_line(token.text.clone().into(), px(font_size), &[run], None);
@@ -281,6 +329,7 @@ pub struct VisualLayoutMetrics {
 
 #[derive(Debug, Clone, Default)]
 pub struct DocumentLayoutCache {
+    pub tex_family: Option<&'static str>,
     pub cached_width_bits: u32,
     pub cached_font_bits: u32,
     pub entries: Vec<CachedLineEntry>,
@@ -298,10 +347,10 @@ struct MonoMetrics {
 }
 
 impl MonoMetrics {
-    fn measure(text_system: &gpui::WindowTextSystem, font_size: f32) -> Self {
+    fn measure(text_system: &gpui::WindowTextSystem, font_size: f32, family: &'static str) -> Self {
         let run = |len| TextRun {
             len,
-            font: gpui::font(crate::platform::mono_font()),
+            font: gpui::font(family),
             color: gpui::black(),
             background_color: None,
             underline: None,
@@ -373,15 +422,16 @@ fn shape_single_line_with_budget(
     total_lines: usize,
     max_width_px: f32,
     font_size: f32,
+    tex_family: Option<&'static str>,
     mono_metrics: &mut Option<MonoMetrics>,
 ) -> CachedLineEntry {
     let use_fast_path = line.len() > MAX_CORE_TEXT_SHAPE_BYTES
         || (total_lines > MAX_SYNC_SHAPE_LINES && (is_fenced || i >= MAX_SYNC_SHAPE_LINES));
     if use_fast_path {
-        let metrics = *mono_metrics.get_or_insert_with(|| MonoMetrics::measure(text_system, font_size));
+        let metrics = *mono_metrics.get_or_insert_with(|| MonoMetrics::measure(text_system, font_size, tex_family.unwrap_or_else(crate::platform::mono_font)));
         return wrap_line_fast_monospace(i, line, is_fenced, max_width_px, metrics);
     }
-    shape_single_line(text_system, i, line, is_fenced, max_width_px, font_size)
+    shape_single_line(text_system, i, line, is_fenced, max_width_px, font_size, tex_family)
 }
 
 fn shape_single_line(
@@ -391,8 +441,11 @@ fn shape_single_line(
     is_fenced: bool,
     max_width_px: f32,
     font_size: f32,
+    tex_family: Option<&'static str>,
 ) -> CachedLineEntry {
-    let tokens = if is_fenced {
+    let tokens = if let Some(family) = tex_family {
+        vec![MarkdownToken { text: line.to_string(), kind: MarkdownTokenKind::Tex(family, Default::default()) }]
+    } else if is_fenced {
         vec![MarkdownToken {
             text: line.to_string(),
             kind: MarkdownTokenKind::CodeText,
@@ -435,6 +488,7 @@ fn evaluate_matching_line(
     width_changed: bool,
     max_width_px: f32,
     font_size: f32,
+    tex_family: Option<&'static str>,
     text_system: &gpui::WindowTextSystem,
     mono_metrics: &mut Option<MonoMetrics>,
 ) -> (CachedLineEntry, bool) {
@@ -465,6 +519,7 @@ fn evaluate_matching_line(
                 total_lines,
                 max_width_px,
                 font_size,
+                tex_family,
                 mono_metrics,
             ),
             false,
@@ -527,6 +582,7 @@ impl DocumentLayoutCache {
                         width_changed,
                         max_width_px,
                         font_size,
+                        self.tex_family,
                         text_system,
                         &mut mono_metrics,
                     );
@@ -545,6 +601,7 @@ impl DocumentLayoutCache {
                         total_lines,
                         max_width_px,
                         font_size,
+                        self.tex_family,
                         &mut mono_metrics,
                     ));
                     shaped_count += 1;
@@ -590,6 +647,7 @@ impl DocumentLayoutCache {
                     width_changed,
                     max_width_px,
                     font_size,
+                    self.tex_family,
                     text_system,
                     &mut mono_metrics,
                 );
@@ -611,6 +669,7 @@ impl DocumentLayoutCache {
                     total_lines,
                     max_width_px,
                     font_size,
+                    self.tex_family,
                     &mut mono_metrics,
                 ));
                 shaped_count += 1;
@@ -627,6 +686,7 @@ impl DocumentLayoutCache {
                     width_changed,
                     max_width_px,
                     font_size,
+                    self.tex_family,
                     text_system,
                     &mut mono_metrics,
                 );
@@ -651,6 +711,7 @@ impl DocumentLayoutCache {
                     total_lines,
                     max_width_px,
                     font_size,
+                    self.tex_family,
                     &mut mono_metrics,
                 ));
                 shaped_count += 1;
@@ -779,10 +840,20 @@ pub fn render_editor_pane(
     selection_ranges: Arc<Vec<std::ops::Range<usize>>>,
     marked_range: Option<std::ops::Range<usize>>,
     failures: &[crate::syntax::VisibleSyntaxFailure],
+    tex: Option<Arc<crate::latex::highlight::Highlighted>>,
 ) -> impl IntoElement {
     let line_count = visual_lines.len().max(1);
     let (cursor_line, cursor_col) = cursor;
-    let theme = theme.clone();
+    let is_tex = tex.is_some();
+    let mut theme = theme.clone();
+    if is_tex {
+        let dark = theme.is_dark;
+        theme.surface = rgb(if dark { 0x121314 } else { 0xffffff }).into();
+        theme.text_primary = rgb(if dark { 0xbbbebf } else { 0x202020 }).into();
+        theme.text_muted = rgb(if dark { 0x858889 } else { 0x606060 }).into();
+        theme.bg = if dark { rgb(0x242526).into() } else { rgba(0xeaeaea40).into() };
+        theme.accent = theme.text_primary;
+    }
     let list_theme = theme.clone();
     let sanitized_lh = zmark_core::config::Preferences::sanitize_line_height(line_height);
 
@@ -812,7 +883,7 @@ pub fn render_editor_pane(
                 let plain_text = list_source.read(_cx).state.doc().path.as_ref()
                     .is_some_and(|p| !zmark_core::file_ops::is_markdown(p));
                 let mut block_spans: std::collections::HashMap<zmark_core::syntax::CodeKey, Arc<[zmark_core::syntax::SyntaxSpan]>> = std::collections::HashMap::new();
-                if is_ast_in_sync && !code_blocks.is_empty() {
+                if !is_tex && is_ast_in_sync && !code_blocks.is_empty() {
                     let min_idx = range.start.min(list_visual_lines.len().saturating_sub(1));
                     let max_idx = range.end.min(list_visual_lines.len());
                     let start_p = list_visual_lines.get(min_idx).map(|v| v.physical_line_idx).unwrap_or(0);
@@ -853,7 +924,7 @@ pub fn render_editor_pane(
                             vl.map(|v| v.is_first).unwrap_or(true),
                             show_line_numbers,
                         );
-                        let gutter_text = if show_line_num {
+                        let gutter_text = if show_line_num && (!is_tex || cursor_line == phys_idx || phys_idx == 0 || (phys_idx + 1) % 10 == 0) {
                             format!("{}", phys_idx + 1)
                         } else {
                             String::new()
@@ -862,7 +933,9 @@ pub fn render_editor_pane(
                         let phys_tokens = match &cached_phys_tokens {
                             Some((cached_idx, tokens)) if *cached_idx == phys_idx => tokens,
                             _ => {
-                                let tokens = if plain_text && (!is_ast_in_sync || code_blocks.is_empty()) {
+                                let tokens = if let Some(highlight) = &tex {
+                                    tex_tokens(highlight, phys_idx, phys_line_str, tex_family(window.text_system()))
+                                } else if plain_text && (!is_ast_in_sync || code_blocks.is_empty()) {
                                     vec![MarkdownToken { text: phys_line_str.to_owned(), kind: MarkdownTokenKind::Plain }]
                                 } else {
                                     physical_line_tokens(phys_idx, phys_line_str, &code_blocks, is_ast_in_sync, &block_spans)
@@ -909,7 +982,7 @@ pub fn render_editor_pane(
 
                         let styled_row = if is_active_subline {
                             row.bg(list_theme.bg)
-                        } else {
+                        } else if is_tex { row } else {
                             row.hover(|s| s.bg(list_theme.bg))
                         };
 
@@ -995,12 +1068,12 @@ pub fn render_editor_pane(
                                     .flex_shrink_0()
                                     .mr(px(EDITOR_GUTTER_MARGIN_RIGHT))
                                     .text_right()
-                                    .text_size(px(font_size * 0.85))
+                                    .text_size(px(if is_tex { font_size } else { font_size * 0.85 }))
                                     .line_height(relative(sanitized_lh))
-                                    .font_family(crate::platform::mono_font())
+                                    .font_family(if is_tex { tex_family(window.text_system()) } else { crate::platform::mono_font() })
                                     .text_color(if is_active_subline {
                                         list_theme.accent
-                                    } else {
+                                    } else if is_tex { list_theme.text_muted } else {
                                         list_theme.text_muted.opacity(0.55)
                                     })
                                     .child(gutter_text),
@@ -1076,7 +1149,7 @@ pub fn render_editor_pane(
                             .child(badge_text),
                     )
                 })
-                .child(
+                .when(!is_tex, |row| row.child(
                     div()
                         .flex()
                         .items_center()
@@ -1097,7 +1170,7 @@ pub fn render_editor_pane(
                             char_count,
                             strings.status_chars
                         )),
-                ),
+                )),
         )
 }
 

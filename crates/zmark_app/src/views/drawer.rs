@@ -987,11 +987,11 @@ fn revealing_children(children: Div, expanded: bool, value: f32, path: PathBuf) 
         }).into_any_element()
 }
 
-fn dir_matches_search(node: &FileTreeNode, q_lower: &str, latex_only: bool) -> bool {
+fn dir_matches_search(node: &FileTreeNode, q_lower: &str) -> bool {
     if node.name.to_lowercase().contains(q_lower) {
         return true;
     }
-    crate::state::node_tree_has_visible_match(&node.children, q_lower, latex_only)
+    crate::state::node_tree_has_match(&node.children, q_lower)
 }
 
 fn render_file_tree_nodes(
@@ -1018,7 +1018,7 @@ fn render_file_tree_nodes(
         if params.hidden_paths.iter().any(|p| node.path.starts_with(p)) { continue; }
         let depth_indent = (depth as f32 + 1.0) * 12.0;
         if node.is_dir {
-            if !search_query.is_empty() && !dir_matches_search(node, &q_lower, params.latex_only) {
+            if !search_query.is_empty() && !dir_matches_search(node, &q_lower) {
                 continue;
             }
             let p = node.path.clone();
@@ -1124,7 +1124,7 @@ fn render_file_tree_nodes(
                 out.push(revealing_children(div().flex().flex_col().gap_0p5().children(children), is_expanded, value, node.path.clone()));
             }
         } else {
-            if is_outline_metadata(&node.path) || (params.latex_only && !zmark_core::file_ops::is_latex_source(&node.path)) { continue; }
+            if is_outline_metadata(&node.path) { continue; }
             if !search_query.is_empty() && !node.name.to_lowercase().contains(&q_lower) {
                 continue;
             }

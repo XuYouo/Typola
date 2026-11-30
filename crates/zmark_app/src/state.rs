@@ -504,7 +504,12 @@ impl AppState {
         let editor = EditorEngine::new(&doc.buffer);
 
         let normalized = normalize_loaded_roots(&preferences.workspace_roots);
-        let workspace_roots = normalized.roots;
+        let mut workspace_roots = normalized.roots;
+        for root in &mut workspace_roots {
+            if let Some(open) = preferences.sidebar_folder_states.get(&root.path) {
+                root.is_expanded = *open && !root.is_missing;
+            }
+        }
         let discarded_roots = normalized.discarded;
 
         let key = if let Some(ref p) = doc.path {
@@ -866,6 +871,36 @@ impl AppState {
             .collect()
     }
 
+    fn remembered_expansions(&self, root: usize) -> HashSet<PathBuf> {
+        let root = &self.workspace_roots[root].path;
+        self.preferences.sidebar_folder_states.iter()
+            .filter(|(path, open)| **open && path.starts_with(root))
+            .map(|(path, _)| path.clone()).collect()
+    }
+
+    // Update loaded folders only. A collapsed parent can have descendants
+    // that have never been scanned in this session.
+    fn remember_folders(&mut self, root_idx: usize) -> bool {
+        if self.search_original_expanded.is_some() { return false; }
+        let root = &self.workspace_roots[root_idx];
+        if root.is_missing { return false; }
+        let states = &mut self.preferences.sidebar_folder_states;
+        let mut changed = states.insert(root.path.clone(), root.is_expanded) != Some(root.is_expanded);
+        let mut pending: Vec<_> = root.tree.iter().collect();
+        while let Some(node) = pending.pop() {
+            if node.is_dir {
+                // Nested folders default to closed, so only open paths need storage.
+                changed |= if node.is_expanded {
+                    states.insert(node.path.clone(), true) != Some(true)
+                } else {
+                    states.remove(&node.path).is_some()
+                };
+                pending.extend(&node.children);
+            }
+        }
+        changed
+    }
+
     pub fn expand_to_file(&mut self, file_path: &std::path::Path) {
         if let Some(root_idx) = self.find_root_index_for_path(file_path) {
             if self.workspace_roots[root_idx].deferred && self.workspace_roots[root_idx].tree.is_empty() {
@@ -885,6 +920,7 @@ impl AppState {
                 is_truncated: &mut bool,
                 avail_entries: usize,
                 avail_files: usize,
+                remembered: &HashSet<PathBuf>,
             ) -> bool {
                 let mut found = false;
                 for node in nodes.iter_mut() {
@@ -895,10 +931,9 @@ impl AppState {
                             if avail_entries == 0 || avail_files == 0 {
                                 *is_truncated = true;
                             }
-                            let empty_set = HashSet::new();
                             let prev_e = budget.entries_left;
                             let prev_f = budget.files_left;
-                            let (children, child_trunc) = scan_root_layer(&node.path, depth + 1, budget, &empty_set, 4);
+                            let (children, child_trunc) = scan_remembered_layer(&node.path, depth + 1, budget, remembered);
                             *entries_used += prev_e.saturating_sub(budget.entries_left);
                             *files_used += prev_f.saturating_sub(budget.files_left);
                             node.children = children;
@@ -917,6 +952,7 @@ impl AppState {
                             is_truncated,
                             avail_entries,
                             avail_files,
+                            remembered,
                         );
                         found = true;
                     }
@@ -935,6 +971,7 @@ impl AppState {
             let mut f_used = 0;
             let mut is_truncated = self.workspace_roots[root_idx].truncated;
 
+            let remembered = self.remembered_expansions(root_idx);
             expand_in_nodes(
                 &mut self.workspace_roots[root_idx].tree,
                 file_path,
@@ -946,6 +983,7 @@ impl AppState {
                 &mut is_truncated,
                 avail_entries,
                 avail_files,
+                &remembered,
             );
 
             self.workspace_roots[root_idx].truncated = is_truncated;
@@ -1125,11 +1163,11 @@ impl AppState {
         let root_files = self.scan_budget.files_left.min(ScanBudget::PER_ROOT_FILE_CAP);
 
         let mut root_budget = ScanBudget::new(root_entries, root_files);
-        let mut expanded_paths = HashSet::new();
+        let mut expanded_paths = self.remembered_expansions(root_idx);
         collect_expanded_paths(&self.workspace_roots[root_idx].tree, &mut expanded_paths);
 
         let root_path = self.workspace_roots[root_idx].path.clone();
-        let (tree, truncated) = scan_root_layer(&root_path, 0, &mut root_budget, &expanded_paths, 4);
+        let (tree, truncated) = scan_remembered_layer(&root_path, 0, &mut root_budget, &expanded_paths);
 
         let consumed_entries = root_entries.saturating_sub(root_budget.entries_left);
         let consumed_files = root_files.saturating_sub(root_budget.files_left);
@@ -1184,12 +1222,12 @@ impl AppState {
 
             let mut root_budget = ScanBudget::new(root_entries, root_files);
 
-            let mut expanded_paths = HashSet::new();
+            let mut expanded_paths = self.remembered_expansions(idx);
             collect_expanded_paths(&self.workspace_roots[idx].tree, &mut expanded_paths);
 
             let root_path = self.workspace_roots[idx].path.clone();
             let (tree, truncated) =
-                scan_root_layer(&root_path, 0, &mut root_budget, &expanded_paths, 4);
+                scan_remembered_layer(&root_path, 0, &mut root_budget, &expanded_paths);
 
             let consumed_entries = root_entries.saturating_sub(root_budget.entries_left);
             let consumed_files = root_files.saturating_sub(root_budget.files_left);
@@ -1228,6 +1266,10 @@ impl AppState {
 
         if self.workspace_roots[root_idx].path == target {
             self.workspace_roots[root_idx].is_expanded = !self.workspace_roots[root_idx].is_expanded;
+            if self.workspace_roots[root_idx].is_expanded && self.workspace_roots[root_idx].deferred {
+                self.refresh_root(root_idx);
+            }
+            if self.remember_folders(root_idx) { self.save_preferences(); }
             return true;
         }
 
@@ -1251,6 +1293,7 @@ impl AppState {
             did_expand: &mut bool,
             avail_entries: usize,
             avail_files: usize,
+            remembered: &HashSet<PathBuf>,
         ) -> bool {
             for node in nodes.iter_mut() {
                 if node.path == target {
@@ -1261,9 +1304,8 @@ impl AppState {
                             if avail_entries == 0 || avail_files == 0 {
                                 *is_truncated = true;
                             }
-                            let empty_set = HashSet::new();
                             let (children, child_trunc) =
-                                scan_root_layer(&node.path, depth + 1, budget, &empty_set, 4);
+                                scan_remembered_layer(&node.path, depth + 1, budget, remembered);
                             node.children = children;
                             if child_trunc {
                                 *is_truncated = true;
@@ -1282,6 +1324,7 @@ impl AppState {
                         did_expand,
                         avail_entries,
                         avail_files,
+                        remembered,
                     )
                 {
                     return true;
@@ -1290,6 +1333,7 @@ impl AppState {
             false
         }
 
+        let remembered = self.remembered_expansions(root_idx);
         let found = toggle_in_nodes(
             &mut self.workspace_roots[root_idx].tree,
             target,
@@ -1299,6 +1343,7 @@ impl AppState {
             &mut did_expand,
             avail_entries,
             avail_files,
+            &remembered,
         );
 
         if found {
@@ -1315,6 +1360,7 @@ impl AppState {
             }
         }
 
+        if found && self.remember_folders(root_idx) { self.save_preferences(); }
         found
     }
 
@@ -1324,10 +1370,13 @@ impl AppState {
             return Ok(None);
         }
         let removed = self.workspace_roots.remove(idx);
+        let old_folder_states = self.preferences.sidebar_folder_states.clone();
+        self.preferences.sidebar_folder_states.retain(|p, _| !p.starts_with(&removed.path));
         self.preferences.workspace_roots =
             self.workspace_roots.iter().map(|r| r.path.clone()).collect();
         if let Err(e) = self.preferences.save_to_path(&self.preferences_path) {
             // 原子回滚
+            self.preferences.sidebar_folder_states = old_folder_states;
             self.workspace_roots.insert(idx, removed);
             self.preferences.workspace_roots =
                 self.workspace_roots.iter().map(|r| r.path.clone()).collect();
@@ -1716,7 +1765,9 @@ impl AppState {
     pub fn remember_session(&mut self) -> Result<(), zmark_core::config::ConfigError> {
         let files: Vec<PathBuf> = self.open_docs.iter().filter_map(|d| d.doc.path.clone()).collect();
         let active = self.doc().path.clone();
-        if files == self.preferences.last_session_files && active == self.preferences.last_active_file {
+        let mut folders_changed = false;
+        for i in 0..self.workspace_roots.len() { folders_changed |= self.remember_folders(i); }
+        if !folders_changed && files == self.preferences.last_session_files && active == self.preferences.last_active_file {
             return Ok(());
         }
         self.preferences.last_session_files = files;
@@ -1734,6 +1785,15 @@ impl AppState {
         }
         if let Some(active) = self.preferences.last_active_file.clone().filter(|p| p.is_file()) {
             let _ = self.open_file(active);
+        }
+        // Reopening tabs reveals their paths. Reapply the saved tree after all tabs are back.
+        for i in 0..self.workspace_roots.len() {
+            if let Some(open) = self.preferences.sidebar_folder_states.get(&self.workspace_roots[i].path).copied() {
+                let expanded = self.remembered_expansions(i);
+                let root = &mut self.workspace_roots[i];
+                root.is_expanded = open && !root.is_missing;
+                root.set_expanded_folders(&expanded);
+            }
         }
         opened
     }
@@ -1890,12 +1950,14 @@ impl AppState {
         let preferences_path = map(&self.preferences_path);
         let hidden_paths: Vec<_> = self.preferences.sidebar_hidden_paths.iter().map(|p| map(p)).collect();
         let pinned_paths: Vec<_> = self.preferences.sidebar_pinned_paths.iter().map(|p| map(p)).collect();
-        let changes_config = hidden_paths != self.preferences.sidebar_hidden_paths
+        let folder_states = self.preferences.sidebar_folder_states.iter().map(|(p, open)| (map(p), *open)).collect();
+        let changes_config = folder_states != self.preferences.sidebar_folder_states || hidden_paths != self.preferences.sidebar_hidden_paths
             || pinned_paths != self.preferences.sidebar_pinned_paths || root_paths.iter().zip(&self.workspace_roots).any(|(p, r)| p != &r.path)
             || preferences_path != self.preferences_path;
         if changes_config {
             let mut preferences = self.preferences.clone();
             preferences.workspace_roots = root_paths.clone();
+            preferences.sidebar_folder_states = folder_states;
             preferences.sidebar_hidden_paths = hidden_paths;
             preferences.sidebar_pinned_paths = pinned_paths;
             if let Err(error) = preferences.save_to_path(&preferences_path) {
@@ -2191,7 +2253,7 @@ impl AppState {
         }
         let q = self.search_query.to_lowercase();
         for root in &self.workspace_roots {
-            if node_tree_has_visible_match(&root.tree, &q, latex_only) {
+            if node_tree_has_match(&root.tree, &q) {
                 return true;
             }
         }
@@ -2675,6 +2737,16 @@ pub fn format_mtime(mtime: Option<std::time::SystemTime>, now: std::time::System
         "{:04}/{:02}/{:02} {:02}:{:02}",
         y, m, d, hour, min
     ))
+}
+
+// Automatic scans normally stop at four levels. A manually opened deeper path
+// is part of the saved tree and should still be reachable after a fresh launch.
+fn scan_remembered_layer(
+    dir: &Path, depth: usize, budget: &mut ScanBudget, expanded: &HashSet<PathBuf>,
+) -> (Vec<FileTreeNode>, bool) {
+    let max_depth = expanded.iter().filter_map(|p| p.strip_prefix(dir).ok())
+        .map(|p| depth + p.components().count()).max().unwrap_or(depth).max(4);
+    scan_root_layer(dir, depth, budget, expanded, max_depth)
 }
 
 pub fn scan_root_layer(

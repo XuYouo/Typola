@@ -1,4 +1,5 @@
 use super::*;
+use crate::latex::highlight::{self, Highlighted, Highlighter};
 use crate::latex::{
     reader::Reader, sync::SourceLocation, Compiler, Inverse, Pdf, ReaderDocument, Snapshot,
 };
@@ -15,6 +16,10 @@ use zmark_core::file_ops::{is_latex_editor, is_latex_source};
 #[derive(Default)]
 pub(super) struct LatexPreview {
     inspected: Option<PathBuf>,
+    highlight_key: Option<(&'static str, bool)>,
+    highlighter: Option<Highlighter>,
+    highlighted: Arc<Highlighted>,
+    highlight_task: Option<Task<()>>,
     pub enabled: bool,
     pub mode: ViewMode,
     compiler: Arc<Mutex<Compiler>>,
@@ -44,6 +49,49 @@ impl Drop for BuildTask {
 }
 
 impl WorkspaceView {
+    pub(crate) fn tex_highlight(&self) -> Option<&Arc<Highlighted>> {
+        self.latex.enabled.then_some(&self.latex.highlighted)
+    }
+
+    pub(super) fn sync_tex_color(&mut self, cx: &mut Context<Self>) {
+        if !self.latex.enabled || self.state.view_mode == ViewMode::Preview {
+            return;
+        }
+        let Some(path) = &self.state.doc().path else {
+            return;
+        };
+        let key = (highlight::language(path), self.state.theme.is_dark);
+        if self.latex.highlight_key != Some(key) {
+            self.latex.highlight_task = None;
+            self.latex.highlighter = None;
+            self.latex.highlighted = Arc::default();
+            self.latex.highlight_key = Some(key);
+        }
+        let source = self.state.editor.lines.clone();
+        if self.latex.highlight_task.is_some() || self.latex.highlighted.is_current(&source) {
+            return;
+        }
+        let previous = self.latex.highlighter.take();
+        self.latex.highlight_task = Some(cx.spawn(async move |view, app| {
+            let worker = app
+                .background_executor()
+                .spawn(async move {
+                    let mut worker = previous.unwrap_or_else(|| Highlighter::new(key.0, key.1));
+                    worker.update(source);
+                    worker
+                })
+                .await;
+            let _ = view.update(app, |this, cx| {
+                if this.latex.highlight_key == Some(key) {
+                    this.latex.highlighted = worker.snapshot.clone();
+                    this.latex.highlighter = Some(worker);
+                    this.latex.highlight_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     pub(super) fn new_latex(&mut self, dir: Option<&PathBuf>, cx: &mut Context<Self>) {
         if let Some(dir) = dir {
             match self.state.create_source_in_dir(dir, true) {
@@ -595,20 +643,42 @@ impl WorkspaceView {
             ),
         ] {
             let active = self.state.view_mode == mode;
-            buttons = buttons.child(render_icon_button(
-                id,
-                format!("LaTeX · {label}"),
-                active,
-                theme,
-                svg()
-                    .path(icon)
-                    .size(px(16.))
-                    .text_color(mode_tab_colors(active, theme).1),
-                cx.listener(move |this, _, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    this.set_view_mode(mode, cx);
+            buttons = buttons.child(
+                render_icon_button(
+                    id,
+                    if mode == ViewMode::Split {
+                        format!("LaTeX · {label} · {}", s.swap_split_hint)
+                    } else {
+                        format!("LaTeX · {label}")
+                    },
+                    active,
+                    theme,
+                    svg()
+                        .path(icon)
+                        .size(px(16.))
+                        .text_color(mode_tab_colors(active, theme).1),
+                    cx.listener(move |this, _, window, cx| {
+                        window.focus(&this.focus_handle, cx);
+                        this.set_view_mode(mode, cx);
+                    }),
+                )
+                .when(mode == ViewMode::Split, |button| {
+                    button.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.state.preferences.latex_pdf_on_left =
+                                !this.state.preferences.latex_pdf_on_left;
+                            this.state.save_preferences();
+                            window.focus(&this.focus_handle, cx);
+                            if this.state.view_mode != ViewMode::Split {
+                                this.set_view_mode(ViewMode::Split, cx);
+                            }
+                            cx.notify();
+                        }),
+                    )
                 }),
-            ));
+            );
         }
         buttons
     }

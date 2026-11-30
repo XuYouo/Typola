@@ -975,7 +975,7 @@ impl WorkspaceView {
 
     pub fn collect_visible_editor_failures(&self) -> Vec<VisibleSyntaxFailure> {
         let mut failures = Vec::new();
-        if !matches!(self.state.view_mode, ViewMode::Source | ViewMode::Split) {
+        if self.latex.enabled || !matches!(self.state.view_mode, ViewMode::Source | ViewMode::Split) {
             return failures;
         }
         let Some(editor_bounds) = self.editor_content_bounds else {
@@ -1095,12 +1095,22 @@ impl WorkspaceView {
         self.last_preview_sync_offset = self.preview_list.offset();
     }
 
+    fn source_font_size(&self) -> f32 {
+        if self.latex.enabled { crate::views::editor::TEX_FONT_SIZE } else { self.state.preferences.font_size }
+    }
+
+    fn source_line_height(&self) -> f32 {
+        if self.latex.enabled { crate::views::editor::TEX_LINE_HEIGHT } else { self.state.preferences.line_height }
+    }
+
     fn editor_text_start_offset(&self, window: &Window) -> f32 {
-        let gutter = crate::views::editor::editor_gutter_width(
+        let gutter = if self.latex.enabled {
+            crate::views::editor::tex_gutter_width(window.text_system(), self.state.editor.lines.len())
+        } else { crate::views::editor::editor_gutter_width(
             window.text_system(),
             self.state.editor.lines.len(),
             self.state.preferences.font_size,
-        );
+        ) };
         crate::views::editor::editor_text_start_offset(gutter)
     }
 
@@ -1110,7 +1120,10 @@ impl WorkspaceView {
             ViewMode::Split => (window.viewport_size().width - drawer_w) * self.split_ratio,
             _ => window.viewport_size().width - drawer_w,
         };
-        (f32::from(available_w) - self.editor_text_start_offset(window)).max(100.0)
+        let right_inset = if self.latex.enabled {
+            crate::views::editor::EDITOR_CONTAINER_PADDING_X + crate::views::editor::EDITOR_ROW_PADDING_X
+        } else { 0.0 };
+        (f32::from(available_w) - self.editor_text_start_offset(window) - right_inset).max(100.0)
     }
 
     pub fn compute_fenced_lines(&self, line_count: usize) -> Vec<bool> {
@@ -1137,10 +1150,15 @@ impl WorkspaceView {
     ) -> Arc<Vec<crate::editor_engine::VisualLine>> {
         if self.is_live_markdown() { return self.cached_visual_lines.clone(); }
         let max_width_px = self.compute_editor_max_width_px(window);
-        let font_size = self.state.preferences.font_size;
+        let font_size = self.source_font_size();
         let rev = self.state.editor.revision;
         let width_bits = max_width_px.round() as u64;
-        let font_bits = crate::platform::font_layout_key(font_size);
+        let font_bits = crate::platform::font_layout_key(font_size) ^ u32::from(self.latex.enabled);
+        let family = self.latex.enabled.then(|| crate::views::editor::tex_family(window.text_system()));
+        if self.document_layout_cache.tex_family != family {
+            self.document_layout_cache = Default::default();
+            self.document_layout_cache.tex_family = family;
+        }
 
         let ast_blocks_changed = !self.state.doc().is_parse_stale()
             && (self.source_code_blocks_rev != rev
@@ -1188,6 +1206,7 @@ impl WorkspaceView {
 
     pub fn process_visible_syntax_defer(&mut self, cx: &mut Context<Self>) {
         self.syntax_defer_armed = false;
+        if self.latex.enabled { return; }
 
         struct CandidateItem {
             key: zmark_core::syntax::CodeKey,
@@ -4263,6 +4282,7 @@ impl Render for WorkspaceView {
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         self.state.update_appearance(is_sys_dark);
+        self.sync_tex_color(cx);
         self.state.theme.refresh_native_selection(window.is_window_active());
         crate::theme::sync_component_theme(&self.state.theme, cx);
         // Sample once per frame, before laying out either pane. Caller-owned
@@ -4454,7 +4474,7 @@ impl Render for WorkspaceView {
             }
         }
 
-        if !self.is_live_markdown() && !self.syntax_defer_armed {
+        if !self.latex.enabled && !self.is_live_markdown() && !self.syntax_defer_armed {
             self.syntax_defer_armed = true;
             let view_defer = cx.entity().clone();
             cx.defer(move |cx| {
@@ -4787,7 +4807,10 @@ impl Render for WorkspaceView {
                         let left_offset = this.visible_drawer_width();
                         let avail_w = (w - left_offset).max(100.0);
                         let offset_x = (x - left_offset).max(0.0);
-                        this.split_ratio = (offset_x / avail_w).clamp(0.20, 0.80);
+                        let left_fraction = (offset_x / avail_w).clamp(0.20, 0.80);
+                        this.split_ratio = if this.latex.enabled && this.state.preferences.latex_pdf_on_left {
+                            1.0 - left_fraction
+                        } else { left_fraction };
                     } else {
                         this.is_resizing_split = false;
                     }
@@ -5747,8 +5770,8 @@ impl Render for WorkspaceView {
                                                                 self.source_display_cursor(),
                                                                 &canvas_theme,
                                                                 strings,
-                                                                self.state.preferences.font_size,
-                                                                self.state.preferences.line_height,
+                                                                self.source_font_size(),
+                                                                self.source_line_height(),
                                                                 self.state.preferences.show_line_numbers,
                                                                 &self.editor_scroll_handle,
                                                                 gutter_width,
@@ -5757,6 +5780,7 @@ impl Render for WorkspaceView {
                                                                 Arc::new(self.source_display_selection_ranges()),
                                                                 self.source_marked_range(),
                                                                 &editor_failures,
+                                                                self.tex_highlight().cloned(),
                                                             ))
                                                             .child(self.render_editor_scrollbar()),
                                                     )
@@ -5810,7 +5834,8 @@ impl Render for WorkspaceView {
                                                 .size_full()
                                                 .flex()
                                                 .overflow_hidden()
-                                                // Left Editor Pane
+                                                .when(self.latex.enabled && self.state.preferences.latex_pdf_on_left, |row| row.flex_row_reverse())
+                                                // Source pane
                                                 .child({
                                                     let view_bounds = cx.entity().clone();
                                                     div()
@@ -5862,8 +5887,8 @@ impl Render for WorkspaceView {
                                                                     self.source_display_cursor(),
                                                                     &canvas_theme,
                                                                     strings,
-                                                                    self.state.preferences.font_size,
-                                                                    self.state.preferences.line_height,
+                                                                    self.source_font_size(),
+                                                                    self.source_line_height(),
                                                                     self.state.preferences.show_line_numbers,
                                                                     &self.editor_scroll_handle,
                                                                     gutter_width,
@@ -5872,6 +5897,7 @@ impl Render for WorkspaceView {
                                                                     Arc::new(self.source_display_selection_ranges()),
                                                                     self.source_marked_range(),
                                                                     &editor_failures,
+                                                                    self.tex_highlight().cloned(),
                                                                 ))
                                                                 .child(self.render_editor_scrollbar()),
                                                         )
@@ -5905,7 +5931,7 @@ impl Render for WorkspaceView {
                                                                 .bg(theme.border),
                                                         ),
                                                 )
-                                                // Right Preview Pane
+                                                // Preview pane
                                                 .child(
                                                     div()
                                                         .w(relative(1.0 - self.split_ratio))
@@ -6054,7 +6080,7 @@ fn render_icon_button<F>(
     theme: &crate::theme::ThemeColors,
     icon: impl IntoElement + 'static,
     handler: F,
-) -> impl IntoElement
+) -> Stateful<Div>
 where
     F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
