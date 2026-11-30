@@ -173,6 +173,7 @@ Platform build dependencies (such as Ubuntu `wayland` / `x11` / `fontconfig` lib
   ```sh
   ./scripts/bundle_macos.sh --install
   ```
+  Local development installs check for stable releases only when you choose **Check for updates** in **About**, even if a stable update was previously downloaded.
 - **Full pre-release verification gate (workspace tests + Phase H/I observation tests + bundle)**:
   ```sh
   ./scripts/full_gate.sh --bundle

@@ -3423,7 +3423,9 @@ impl WorkspaceView {
     }
 
     fn init_update_service(&mut self, cx: &mut Context<Self>) {
-        if !self.update_config.enabled {
+        // Local builds can contain work newer than their release version number.
+        // Only an explicit update check should offer to switch them to stable.
+        if cfg!(feature = "local-install") || !self.update_config.enabled {
             return;
         }
         let staged_path = self

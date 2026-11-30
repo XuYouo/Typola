@@ -170,6 +170,7 @@ Linux 等平台的系统构建依赖见 [`.github/workflows/build-desktop.yml`](
   ```sh
   ./scripts/bundle_macos.sh --install
   ```
+  本机开发版可在「关于」中手动检查正式版更新。启动时会保留当前开发版本，即使已有下载好的正式版更新。
 - **发布前全量门禁校验（workspace 全量测试 + Phase H/I 专项 + 打包）**：
   ```sh
   ./scripts/full_gate.sh --bundle
