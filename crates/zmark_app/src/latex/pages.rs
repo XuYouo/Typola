@@ -1,15 +1,69 @@
 //! Rasterize just the requested page. The PDF itself remains available for export.
 use std::{io, path::Path, sync::Arc};
 
+/// Page coordinates in PDF points, before display rotation. SyncTeX measures
+/// from the upper left of the media box; PDFKit uses the PDF coordinate system.
+#[derive(Clone, Copy)]
+pub struct Geometry {
+    media: [f64; 4],
+    crop: [f64; 4],
+    rotation: i32,
+}
+
+impl Geometry {
+    pub fn sync_point(self, u: f64, v: f64) -> (f64, f64) {
+        let (u, v) = match self.rotation.rem_euclid(360) {
+            90 => (v, 1.0 - u),
+            180 => (1.0 - u, 1.0 - v),
+            270 => (1.0 - v, u),
+            _ => (u, v),
+        };
+        (
+            self.crop[0] - self.media[0] + u * (self.crop[2] - self.crop[0]),
+            self.media[3] - self.crop[3] + v * (self.crop[3] - self.crop[1]),
+        )
+    }
+
+    pub fn display_point(self, x: f64, y: f64) -> (f64, f64) {
+        let u = (x + self.media[0] - self.crop[0]) / (self.crop[2] - self.crop[0]);
+        let v = (y - self.media[3] + self.crop[3]) / (self.crop[3] - self.crop[1]);
+        match self.rotation.rem_euclid(360) {
+            90 => (1.0 - v, u),
+            180 => (1.0 - u, 1.0 - v),
+            270 => (v, 1.0 - u),
+            _ => (u, v),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn display_media_point(self, x: f64, y: f64) -> (f64, f64) {
+        let w = self.media[2] - self.media[0];
+        let h = self.media[3] - self.media[1];
+        match self.rotation.rem_euclid(360) {
+            90 => (h - y, x),
+            180 => (w - x, h - y),
+            270 => (y, w - x),
+            _ => (x, y),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn pdf_point(self, x: f64, y: f64) -> (f64, f64) {
+        (self.media[0] + x, self.media[3] - y)
+    }
+}
+
 pub struct Page {
+    pub geometry: Geometry,
     pub image: Arc<gpui::RenderImage>,
     pub number: usize,
     pub count: usize,
 }
 
 pub fn render_page(path: &Path, requested: usize) -> io::Result<Page> {
-    let (pixels, number, count) = raster(path, requested)?;
+    let (pixels, number, count, geometry) = raster(path, requested)?;
     Ok(Page {
+        geometry,
         image: Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)])),
         number,
         count,
@@ -17,7 +71,7 @@ pub fn render_page(path: &Path, requested: usize) -> io::Result<Page> {
 }
 
 #[cfg(target_os = "macos")]
-fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize, usize)> {
+fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize, usize, Geometry)> {
     use objc2_core_foundation::{CGPoint, CGRect, CGSize, CFURL};
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -35,8 +89,22 @@ fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize,
     let page = CGPDFDocument::page(Some(&doc), number)
         .ok_or_else(|| io::Error::other("Cannot read PDF page"))?;
     let crop = CGPDFBox::CropBox;
-    let mut size = CGPDFPage::box_rect(Some(&page), crop).size;
-    if CGPDFPage::rotation_angle(Some(&page)).rem_euclid(180) == 90 {
+    let crop_rect = CGPDFPage::box_rect(Some(&page), crop);
+    let edges = |r: CGRect| {
+        [
+            r.origin.x,
+            r.origin.y,
+            r.origin.x + r.size.width,
+            r.origin.y + r.size.height,
+        ]
+    };
+    let geometry = Geometry {
+        media: edges(CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox)),
+        crop: edges(crop_rect),
+        rotation: CGPDFPage::rotation_angle(Some(&page)),
+    };
+    let mut size = crop_rect.size;
+    if geometry.rotation.rem_euclid(180) == 90 {
         std::mem::swap(&mut size.width, &mut size.height);
     }
     if !size.width.is_finite()
@@ -75,11 +143,11 @@ fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize,
     );
     CGContext::draw_pdf_page(Some(&ctx), Some(&page));
     drop(ctx);
-    Ok((pixels, number, count))
+    Ok((pixels, number, count, geometry))
 }
 
 #[cfg(not(target_os = "macos"))]
-fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize, usize)> {
+fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize, usize, Geometry)> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let info = super::run(
         super::tool("pdfinfo")?.env("LC_ALL", "C").arg(path),
@@ -91,6 +159,32 @@ fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize,
         .filter(|n| *n > 0)
         .ok_or_else(|| io::Error::other("Cannot read PDF page count"))?;
     let number = requested.clamp(1, count);
+    let info = super::run(
+        super::tool("pdfinfo")?
+            .env("LC_ALL", "C")
+            .args(["-box", "-f", &number.to_string(), "-l", &number.to_string()])
+            .arg(path),
+        &cancel,
+    )?;
+    let field = |name: &str| {
+        info.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find_map(|(key, value)| key.ends_with(name).then_some(value.trim()))
+    };
+    let bbox = |name: &str| -> io::Result<[f64; 4]> {
+        field(name)
+            .unwrap_or("")
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect::<Vec<f64>>()
+            .try_into()
+            .map_err(|_| io::Error::other("Invalid PDF page box"))
+    };
+    let geometry = Geometry {
+        media: bbox("MediaBox")?,
+        crop: bbox("CropBox")?,
+        rotation: field("rot").and_then(|v| v.parse().ok()).unwrap_or(0),
+    };
     let dest = tempfile::tempdir()?;
     super::run(
         super::tool("pdftoppm")?
@@ -115,5 +209,5 @@ fn raster(path: &Path, requested: usize) -> io::Result<(image::RgbaImage, usize,
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok((pixels, number, count))
+    Ok((pixels, number, count, geometry))
 }

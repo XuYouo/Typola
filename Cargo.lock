@@ -9081,6 +9081,7 @@ dependencies = [
  "objc2-core-graphics",
  "percent-encoding",
  "ring",
+ "roxmltree 0.21.2",
  "serde_json",
  "tempfile",
  "usvg 0.45.1",

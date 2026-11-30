@@ -25,6 +25,9 @@ serde_json = "1.0"
 hex = "0.4"
 futures = "0.3"
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+roxmltree = "0.21"
+
 [target.'cfg(windows)'.dependencies]
 junction = { version = "2.1", default-features = false }
 

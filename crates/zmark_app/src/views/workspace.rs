@@ -3933,7 +3933,7 @@ impl WorkspaceView {
                             .when(self.latex.enabled, |el| el.child(self.latex_modes(cx)))
                             .when(self.find.open, |el| {
                                 let canvas_width = viewport_w - self.visible_drawer_width();
-                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - if self.latex.enabled { 256. } else { 160. }).clamp(180., 296.);
+                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - if self.latex.enabled { 350. } else { 160. }).clamp(180., 296.);
                                 el.child(self.render_find(find_width, window, cx))
                             })
                             .child(div().debug_selector(|| "btn_find".into()).child(render_animated_icon_button(
@@ -4985,12 +4985,19 @@ impl Render for WorkspaceView {
                     return;
                 }
 
+                let mods = event.keystroke.modifiers;
+                if this.latex.enabled && mods.secondary(cx) && mods.alt && !mods.shift
+                    && key.eq_ignore_ascii_case("j") && this.focus_handle.is_focused(window)
+                    && this.state.pending_close.is_none() && this.state.pending_remove_root.is_none()
+                {
+                    this.forward_search(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.source_key_down(event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
-                let key = event.keystroke.key.as_str();
-                let mods = event.keystroke.modifiers;
                 if (this.preview_focused || this.state.view_mode == ViewMode::Preview)
                     && !mods.platform
                     && !mods.control

@@ -54,7 +54,11 @@ Outline notebooks appear alongside Markdown files in the sidebar with a distinct
 
 Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. A successful build updates the current page. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
 
-The project tree shows editable chapters, bibliographies, document classes, and styles. In a multi-file project, use `% !TeX root = ../main.tex` to select the main document. LuaLaTeX is the default. Set `% !TeX program = xelatex` or `pdflatex` in the main file to choose another engine. Install a TeX distribution with `latexmk` and the selected engine. macOS draws PDFs with Core Graphics. Windows and Linux also require Poppler's `pdfinfo` and `pdftoppm` on PATH.
+The engine menu in the top-right corner offers **Auto**, **pdfLaTeX**, **XeLaTeX**, and **LuaLaTeX**. ZMark remembers the selection locally for each main document and its chapters. Auto honors the main file’s `% !TeX program` directive, then checks for a successful build record. Without either it starts with LuaLaTeX and retries recognized engine incompatibilities with a compatible engine.
+
+Double-click PDF text to open its source chapter at the corresponding position. Cmd-click on macOS and Ctrl-click on Windows or Linux also work. Generated content such as equations can map to a source line. To go from the editor to the PDF, click the pin in the PDF toolbar or press `Cmd+Alt+J` (`Ctrl+Alt+J` on Windows and Linux). A marker appears on the matching page.
+
+The project tree shows editable chapters, bibliographies, classes, and styles. Use `% !TeX root = ../main.tex` in a chapter to select the main document. Install a TeX distribution with `latexmk`, the selected engine, and `synctex`. macOS uses the system PDF frameworks. Windows and Linux use Poppler’s `pdfinfo`, `pdftoppm`, and `pdftotext`.
 
 ## Architecture & Tech Stack
 

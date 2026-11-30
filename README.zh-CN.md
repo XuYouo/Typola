@@ -51,7 +51,11 @@
 
 打开已有的 `.tex`，或从侧栏的「＋」选择「新建 LaTeX 文档」。标题栏的源码、双栏、预览图标分别用于编辑源码、对照 PDF 和单独阅读 PDF。在双栏中停笔约 350 毫秒后，ZMark 会将未保存的修改交给本机 `latexmk`。成功后自动刷新当前页，编译出错时显示诊断并保留上一版 PDF。点击下载图标可选择 PDF 的导出位置。
 
-LaTeX 工程侧栏保留章节、参考文献、文档类和样式等源文件。多文件项目可在章节或文献文件顶部写 `% !TeX root = ../main.tex`。默认引擎为 LuaLaTeX，主文件可以用 `% !TeX program = xelatex` 或 `pdflatex` 选择引擎。编译需要安装包含 `latexmk` 和所选引擎的 TeX 发行版。macOS 使用系统 PDF 绘制，Windows 和 Linux 还需要在 PATH 中提供 Poppler 的 `pdfinfo` 和 `pdftoppm`。
+右上角的引擎菜单可为当前主文档选择「自动」、pdfLaTeX、XeLaTeX 或 LuaLaTeX。选择会保存在本机，同一工程的章节共用该设置。「自动」优先读取主文件的 `% !TeX program = xelatex` 等声明，再参考成功编译记录。没有记录时先用 LuaLaTeX，遇到可识别的引擎兼容错误会换用相应引擎。
+
+双击 PDF 正文可以打开对应的章节并将光标移到源码。macOS 也支持 ⌘ 单击，Windows 和 Linux 支持 Ctrl 单击。公式、宏展开等位置按 SyncTeX 映射到源行。要从源码返回 PDF，点击 PDF 工具栏的图钉，或按 `⌘⌥J`（Windows、Linux 为 `Ctrl+Alt+J`），对应页面会显示定位标记。
+
+LaTeX 工程侧栏显示章节、参考文献、文档类和样式等源文件。多文件项目可在章节顶部写 `% !TeX root = ../main.tex`。编译和双向定位需要包含 `latexmk`、所选引擎和 `synctex` 的 TeX 发行版。macOS 使用系统 PDF 框架。Windows 和 Linux 使用 Poppler 的 `pdfinfo`、`pdftoppm` 和 `pdftotext`。
 
 ## 架构与技术栈
 

@@ -485,8 +485,27 @@ impl WallpaperPreferences {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LatexEngine {
+    #[serde(rename = "pdflatex")]
+    Pdf,
+    #[serde(rename = "xelatex")]
+    Xe,
+    #[serde(rename = "lualatex")]
+    Lua,
+}
+
+impl LatexEngine {
+    pub fn label(self) -> &'static str {
+        match self { Self::Pdf => "pdfLaTeX", Self::Xe => "XeLaTeX", Self::Lua => "LuaLaTeX" }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
+    /// Explicit compiler overrides keyed by the main TeX document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub latex_engines: BTreeMap<PathBuf, LatexEngine>,
     /// Body and interface font family; `""` or `"system-ui"` keeps the platform default.
     pub font_family: String,
     /// Code block and source editor font family; `""` keeps the platform default.
@@ -555,6 +574,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            latex_engines: BTreeMap::new(),
             font_family: "system-ui".to_string(),
             code_font_family: String::new(),
             font_size: 16.0,

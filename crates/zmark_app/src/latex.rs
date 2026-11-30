@@ -8,14 +8,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tempfile::{NamedTempFile, TempDir};
+use zmark_core::config::LatexEngine;
 use zmark_core::file_ops::is_tex_document;
 
 pub(crate) mod pages;
+pub(crate) mod sync;
 pub use pages::render_page;
 
 pub struct Snapshot {
     pub active: PathBuf,
     pub workspace: Option<PathBuf>,
+    pub preview_main: Option<PathBuf>,
     pub buffers: HashMap<PathBuf, String>,
 }
 
@@ -87,7 +90,7 @@ impl Snapshot {
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
-    fn main_file(&self) -> io::Result<PathBuf> {
+    pub fn main_file(&self) -> io::Result<PathBuf> {
         let parent = self
             .active
             .parent()
@@ -97,6 +100,13 @@ impl Snapshot {
         loop {
             let source = self.header(&target)?;
             let Some(root) = directive(&source, "root") else {
+                // A chapter reached through inverse search already belongs to this PDF,
+                // even when several main documents include the same chapter.
+                if target == self.active {
+                    if let Some(main) = self.preview_main.as_ref().filter(|p| p.is_file()) {
+                        return Ok(main.clone());
+                    }
+                }
                 if target != self.active || (is_tex_document(&target) && standalone(&source)) {
                     return Ok(target);
                 }
@@ -176,11 +186,20 @@ impl Snapshot {
 }
 
 pub struct Pdf {
-    pub file: NamedTempFile,
+    directory: TempDir,
+    staged: PathBuf,
+    work: PathBuf,
+    base: PathBuf,
+    pub engine: LatexEngine,
+    pub has_sync: bool,
     pub main: PathBuf,
 }
 
 impl Pdf {
+    pub fn path(&self) -> PathBuf {
+        self.directory.path().join("preview.pdf")
+    }
+
     pub fn export(&self, destination: &Path) -> io::Result<()> {
         if !destination
             .extension()
@@ -189,7 +208,7 @@ impl Pdf {
             return Err(io::Error::other("Choose a filename ending in .pdf"));
         }
         let mut temp = NamedTempFile::new_in(destination.parent().unwrap_or(Path::new(".")))?;
-        io::copy(&mut fs::File::open(self.file.path())?, &mut temp)?;
+        io::copy(&mut fs::File::open(self.path())?, &mut temp)?;
         temp.persist(destination)?;
         Ok(())
     }
@@ -199,6 +218,7 @@ struct BuildDirectory {
     dir: TempDir,
     main: PathBuf,
     had_bibliography_overlay: bool,
+    last_engine: Option<LatexEngine>,
 }
 
 #[derive(Default)]
@@ -207,27 +227,29 @@ pub struct Compiler {
 }
 
 impl Compiler {
-    pub fn compile(&mut self, mut input: Snapshot, cancel: &AtomicBool) -> io::Result<Pdf> {
+    pub fn compile(
+        &mut self,
+        mut input: Snapshot,
+        overrides: &std::collections::BTreeMap<PathBuf, LatexEngine>,
+        cancel: &AtomicBool,
+    ) -> io::Result<Pdf> {
         let main = input.main_file()?;
         let project = main
             .parent()
             .ok_or_else(|| io::Error::other("Missing project directory"))?;
         let header = input.header(&main)?;
-        let engine = match directive(&header, "program")
-            .unwrap_or("lualatex")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "pdflatex" => "-pdf",
-            "xelatex" => "-xelatex",
-            "lualatex" => "-lualatex",
-            other => return Err(io::Error::other(format!("Unsupported TeX engine: {other}"))),
+        let explicit = match overrides.get(&main) {
+            Some(engine) => Some(*engine),
+            None => directive(&header, "program")
+                .map(parse_engine)
+                .transpose()?,
         };
         if self.build.as_ref().is_none_or(|b| b.main != main) {
             self.build = Some(BuildDirectory {
                 dir: tempfile::tempdir()?,
                 main: main.clone(),
                 had_bibliography_overlay: false,
+                last_engine: None,
             });
         }
         let build = self.build.as_mut().unwrap();
@@ -239,10 +261,10 @@ impl Compiler {
             .filter(|p| main.starts_with(p) && input.active.starts_with(p))
             .or_else(|| project.ancestors().find(|p| input.active.starts_with(p)))
             .unwrap_or(project);
-        let sources = tempfile::tempdir_in(build.dir.path())?;
-        let work = sources.path().join(project.strip_prefix(base).unwrap());
-        let out = build.dir.path().join("out");
-        fs::create_dir_all(&out)?;
+        // Keep the exact inputs and their SyncTeX paths alive with the displayed PDF.
+        let directory = tempfile::tempdir()?;
+        let sources = directory.path().canonicalize()?.join("inputs");
+        let work = sources.join(project.strip_prefix(base).unwrap());
         if !input.buffers.contains_key(&main) {
             input
                 .buffers
@@ -256,7 +278,7 @@ impl Compiler {
             let Ok(relative) = path.strip_prefix(base) else {
                 continue;
             };
-            let staged = sources.path().join(relative);
+            let staged = sources.join(relative);
             fs::create_dir_all(staged.parent().unwrap())?;
             fs::write(staged, text)?;
             has_bibliography_overlay |= is_bibliography_input(&path);
@@ -271,14 +293,18 @@ impl Compiler {
         // Project only the directories split by editor buffers; whole untouched
         // directories (e.g. figures/) occupy one link, regardless of their size.
         for dir in directories {
-            let dest = sources.path().join(dir.strip_prefix(base).unwrap());
+            let dest = sources.join(dir.strip_prefix(base).unwrap());
             for entry in fs::read_dir(&dir)?.flatten() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(io::Error::other("Cancelled"));
                 }
                 let name = entry.file_name();
                 let path = entry.path();
-                if name.to_string_lossy().starts_with('.') || build.dir.path().starts_with(&path) {
+                if name.to_string_lossy().starts_with('.')
+                    || build.dir.path().starts_with(&path)
+                    || directory.path().starts_with(&path)
+                    || (dir == project && job_output(&main, &path))
+                {
                     continue;
                 }
                 let dest = dest.join(name);
@@ -290,48 +316,194 @@ impl Compiler {
         }
         let bibliography_changed = has_bibliography_overlay || build.had_bibliography_overlay;
         build.had_bibliography_overlay = has_bibliography_overlay;
-        let mut cmd = tool("latexmk")?;
-        cmd.current_dir(&work).args([
-            "-norc",
-            // A new overlay can shadow a previously recorded input with the
-            // same name, even when the on-disk file has not changed.
-            if bibliography_changed { "-g" } else { "-gt" },
-            engine,
-            "-no-shell-escape",
-            "-interaction=nonstopmode",
-            "-halt-on-error",
-            "-file-line-error",
-        ]);
-        // A relative, explicitly prefixed source name cannot be interpreted as an option.
-        cmd.arg(format!("-outdir={}", out.display()))
-            .arg(Path::new(".").join(main.file_name().unwrap()));
-        for key in ["TEXINPUTS", "BIBINPUTS", "BSTINPUTS", "LUAINPUTS"] {
-            let mut paths = vec![PathBuf::from("."), work.clone(), project.to_owned()];
-            if let Some(existing) = std::env::var_os(key) {
-                paths.extend(std::env::split_paths(&existing));
+        let first = explicit
+            .or(build.last_engine)
+            .or_else(|| previous_engine(&main))
+            .unwrap_or(LatexEngine::Lua);
+        let mut engine = first;
+        let mut tried = Vec::new();
+        loop {
+            tried.push(engine);
+            let out = build.dir.path().join(engine.label());
+            fs::create_dir_all(&out)?;
+            let job = out.join(main.file_name().unwrap());
+            let mut cmd = tool("latexmk")?;
+            cmd.current_dir(&work).args([
+                "-norc",
+                if bibliography_changed { "-g" } else { "-gt" },
+                match engine {
+                    LatexEngine::Pdf => "-pdf",
+                    LatexEngine::Xe => "-xelatex",
+                    LatexEngine::Lua => "-lualatex",
+                },
+                "-synctex=1",
+                "-no-shell-escape",
+                "-interaction=nonstopmode",
+                "-halt-on-error",
+                "-file-line-error",
+            ]);
+            cmd.arg(format!("-outdir={}", out.display()))
+                .arg(Path::new(".").join(main.file_name().unwrap()));
+            for key in ["TEXINPUTS", "BIBINPUTS", "BSTINPUTS", "LUAINPUTS"] {
+                let mut paths = vec![PathBuf::from("."), work.clone(), project.to_owned()];
+                if let Some(existing) = std::env::var_os(key) {
+                    paths.extend(std::env::split_paths(&existing));
+                }
+                paths.push(PathBuf::new());
+                cmd.env(key, std::env::join_paths(paths).map_err(io::Error::other)?);
             }
-            paths.push(PathBuf::new()); // Retain the engine's standard search path.
-            cmd.env(key, std::env::join_paths(paths).map_err(io::Error::other)?);
-        }
-        let job = out.join(main.file_name().unwrap());
-        if let Err(err) = run(&mut cmd, cancel) {
-            let log = fs::File::open(job.with_extension("log"))
-                .ok()
-                .and_then(|mut f| tail(&mut f).ok());
-            let diagnostic = log.as_deref().and_then(|log| {
-                log.lines().find(|l| {
-                    l.starts_with('!')
-                        || l.contains(" Error:")
-                        || l.contains(": Undefined control sequence")
-                        || l.contains(": Missing ")
-                })
+            if let Err(err) = run(&mut cmd, cancel) {
+                let log = fs::File::open(job.with_extension("log"))
+                    .and_then(|mut f| tail(&mut f))
+                    .unwrap_or_default();
+                let detail = diagnostic(&log).unwrap_or_else(|| err.to_string());
+                if explicit.is_none() && !cancel.load(Ordering::Relaxed) {
+                    if let Some(next) =
+                        compatible_engine(&detail, engine).filter(|e| !tried.contains(e))
+                    {
+                        engine = next;
+                        continue;
+                    }
+                }
+                self.build = None;
+                return Err(io::Error::other(format!("{} · {detail}", engine.label())));
+            }
+            fs::copy(
+                job.with_extension("pdf"),
+                directory.path().join("preview.pdf"),
+            )?;
+            // A document may explicitly disable SyncTeX. Its PDF can still be read and exported.
+            let has_sync = match fs::copy(
+                job.with_extension("synctex.gz"),
+                directory.path().join("preview.synctex.gz"),
+            ) {
+                Ok(_) => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            if explicit.is_none() {
+                build.last_engine = Some(engine);
+            }
+            return Ok(Pdf {
+                directory,
+                staged: sources,
+                has_sync,
+                work,
+                base: base.to_owned(),
+                engine,
+                main,
             });
-            self.build = None; // A stopped engine may have left incomplete auxiliary files.
-            return Err(diagnostic.map_or(err, io::Error::other));
         }
-        let file = NamedTempFile::new()?;
-        fs::copy(job.with_extension("pdf"), file.path())?;
-        Ok(Pdf { file, main })
+    }
+}
+
+fn parse_engine(name: &str) -> io::Result<LatexEngine> {
+    [LatexEngine::Pdf, LatexEngine::Xe, LatexEngine::Lua]
+        .into_iter()
+        .find(|e| e.label().eq_ignore_ascii_case(name))
+        .ok_or_else(|| io::Error::other(format!("Unsupported TeX engine: {name}")))
+}
+
+fn previous_engine(main: &Path) -> Option<LatexEngine> {
+    let mut file = fs::File::open(main.with_extension("log")).ok()?;
+    let mut header = [0; 128];
+    let n = file.read(&mut header).ok()?;
+    let header = String::from_utf8_lossy(&header[..n]);
+    let engine = if header.starts_with("This is XeTeX") {
+        LatexEngine::Xe
+    } else if header.starts_with("This is pdfTeX") {
+        LatexEngine::Pdf
+    } else if header.starts_with("This is Lua") {
+        LatexEngine::Lua
+    } else {
+        return None;
+    };
+    tail(&mut file)
+        .ok()?
+        .contains("Output written on ")
+        .then_some(engine)
+}
+
+fn job_output(main: &Path, input: &Path) -> bool {
+    let Some(stem) = main.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let suffix = input
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix(stem));
+    matches!(
+        suffix,
+        Some(
+            ".aux"
+                | ".pdf"
+                | ".xdv"
+                | ".dvi"
+                | ".out"
+                | ".log"
+                | ".synctex.gz"
+                | ".toc"
+                | ".lof"
+                | ".lot"
+                | ".fls"
+                | ".fdb_latexmk"
+                | ".blg"
+                | ".bcf"
+                | ".run.xml"
+        )
+    )
+}
+
+fn diagnostic(log: &str) -> Option<String> {
+    let mut lines = log.lines().skip_while(|l| {
+        !(l.starts_with('!')
+            || l.contains(" Error:")
+            || l.contains(": Undefined control sequence")
+            || l.contains(": Missing "))
+    });
+    let first = lines.next()?;
+    let mut diagnostic = first.to_owned();
+    for line in lines.take(12) {
+        if line.starts_with("Here is how much") || line.starts_with("!  ==>") {
+            break;
+        }
+        if !line.trim().is_empty() {
+            diagnostic.push('\n');
+            diagnostic.extend(line.chars().take(300));
+        }
+        if line.starts_with("l.") {
+            break;
+        }
+    }
+    Some(diagnostic)
+}
+
+fn compatible_engine(detail: &str, engine: LatexEngine) -> Option<LatexEngine> {
+    let d = detail.to_ascii_lowercase();
+    if engine != LatexEngine::Pdf
+        && d.contains("undefined control sequence")
+        && [
+            r"\pdfpage",
+            r"\pdfoutput",
+            r"\pdfminorversion",
+            r"\pdfinfo",
+            r"\pdfobj",
+        ]
+        .iter()
+        .any(|primitive| d.contains(primitive))
+    {
+        Some(LatexEngine::Pdf)
+    } else if engine != LatexEngine::Xe
+        && (d.contains("xetex")
+            || d.contains("xelatex")
+            || d.contains("fontspec")
+            || d.contains("unicode character"))
+    {
+        Some(LatexEngine::Xe)
+    } else if engine != LatexEngine::Lua && (d.contains("luatex") || d.contains("lualatex")) {
+        Some(LatexEngine::Lua)
+    } else {
+        None
     }
 }
 
@@ -375,7 +547,7 @@ fn tool(name: &str) -> io::Result<Command> {
         .ok_or_else(|| {
             io::Error::other(format!(
                 "Missing {name}. Install {} and reopen ZMark.",
-                if name == "latexmk" {
+                if matches!(name, "latexmk" | "synctex") {
                     "TeX Live (MacTeX on macOS)"
                 } else {
                     "Poppler"
