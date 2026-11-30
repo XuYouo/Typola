@@ -11,13 +11,16 @@ use zmark_core::config::Preferences;
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    let initial_path = if args.len() > 1 {
+    let mut initial_path = if args.len() > 1 {
         Some(PathBuf::from(&args[1]))
     } else {
         None
     };
 
+    let initial_pdf = initial_path.take_if(|p| zmark_app::is_pdf(p));
     let preferences = Preferences::load_or_default();
+    let pdf_browser_label =
+        zmark_core::i18n::get_strings(preferences.locale.resolve()).pdf_open_browser;
     let probe = zmark_app::frame_probe::requested();
     // Probe scenarios open a generated document with isolated preferences so a
     // measurement run never rewrites the user's session or config.
@@ -88,6 +91,19 @@ fn main() {
             });
             let focus_handle = view.read(cx).focus_handle.clone();
             window.focus(&focus_handle, cx);
+            // A standalone PDF window also uses the workspace's native file picker.
+            let main_window = window.window_handle();
+            let file_workspace = view.downgrade();
+            cx.on_action(move |_: &zmark_app::actions::OpenFileDialog, cx| {
+                let file_workspace = file_workspace.clone();
+                cx.defer(move |cx| {
+                    let _ = main_window.update(cx, |_, window, cx| {
+                        window.activate_window();
+                        let _ = file_workspace
+                            .update(cx, |workspace, cx| workspace.open_file_dialog(cx));
+                    });
+                });
+            });
             #[cfg(target_os = "macos")]
             zmark_app::native_menu::init(&view, window, cx);
 
@@ -155,5 +171,10 @@ fn main() {
             })
         })
         .unwrap();
+        if let Some(pdf) = initial_pdf {
+            if let Err(err) = zmark_app::open_pdf_file(pdf, pdf_browser_label, cx) {
+                eprintln!("PDF: {err}");
+            }
+        }
     });
 }

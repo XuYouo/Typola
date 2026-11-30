@@ -112,6 +112,7 @@ fn position_in_lines(lines: &[String], mut offset: usize) -> (usize, usize) {
 impl WorkspaceView {
     pub fn source_accepts_input(&self, window: &Window, cx: &App) -> bool {
         self.state.doc().outline.is_none()
+            && self.focused_pdf_reader().is_none()
             && !self.sidebar_busy
             && self.state.active.is_some()
             && if self.block_edit.is_some() {
@@ -611,6 +612,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(reader) = self.focused_pdf_reader() {
+            reader.focus_editor(cx);
+        }
         if self.source_composition.is_some() {
             self.cancel_source_composition();
             self.end_source_drag();

@@ -11,9 +11,12 @@ use tempfile::{NamedTempFile, TempDir};
 use zmark_core::config::LatexEngine;
 use zmark_core::file_ops::is_tex_document;
 
-pub(crate) mod pages;
+mod pages;
+pub(crate) mod reader;
+mod reader_server;
+pub use reader::{is_pdf, open_file as open_pdf_file};
+pub(crate) use reader_server::{Document as ReaderDocument, Inverse};
 pub(crate) mod sync;
-pub use pages::render_page;
 
 pub struct Snapshot {
     pub active: PathBuf,

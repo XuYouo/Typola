@@ -65,6 +65,8 @@ cat << EOF > "$BUNDLE_DIR/Contents/Info.plist"
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
+    <key>NSAppTransportSecurity</key>
+    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -83,6 +85,12 @@ cat << EOF > "$BUNDLE_DIR/Contents/Info.plist"
                 <string>net.daringfireball.markdown</string>
                 <string>public.plain-text</string>
             </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>PDF Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
         </dict>
         <dict>
             <key>CFBundleTypeName</key>

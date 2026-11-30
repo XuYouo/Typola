@@ -2057,7 +2057,7 @@ impl WorkspaceView {
     /// Reclaims GPU texture memory by dropping any active HiDPI lightbox image.
     pub fn on_document_swapped(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
         if self.latex.enabled { self.preview_focused = false; }
-        self.reset_latex(window.as_deref_mut(), cx);
+        self.reset_latex();
         self.state.view_mode = ViewMode::Source;
         if let Some((_, previous_focus)) = &mut self.settings_page {
             *previous_focus = self.focus_handle.clone();
@@ -3112,6 +3112,41 @@ impl WorkspaceView {
         }
     }
 
+    pub fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_shortcut_blocked() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(app, |this, cx| {
+                        if let Err(err) = this.open_picked_file(path, cx) {
+                            this.error_banner = Some(err.to_string());
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_picked_file(&mut self, path: PathBuf, cx: &mut Context<Self>) -> std::io::Result<()> {
+        if crate::is_pdf(&path) {
+            return crate::open_pdf_file(path, self.state.strings.pdf_open_browser, cx);
+        }
+        self.restore_sidebar_path(&path, cx);
+        self.state.load_file(path)?;
+        self.on_document_swapped(None, cx);
+        Ok(())
+    }
+
     /// Open files or folders handed to ZMark from outside (drag and drop, Finder "Open With").
     pub fn open_external_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let mut errors = Vec::new();
@@ -3121,6 +3156,10 @@ impl WorkspaceView {
             if path.is_dir() {
                 if let Err(msg) = self.open_or_add_workspace_dir(&path, cx) {
                     errors.push(format!("{}: {}", path.display(), msg));
+                }
+            } else if crate::is_pdf(&path) {
+                if let Err(err) = crate::open_pdf_file(path.clone(), self.state.strings.pdf_open_browser, cx) {
+                    errors.push(format!("{}: {err}", path.display()));
                 }
             } else {
                 match self.state.load_file(path.clone()) {
@@ -4169,6 +4208,7 @@ impl Render for WorkspaceView {
             if &*gpui_component::locale() != tag { gpui_component::set_locale(tag); }
         }
         if let Some((page, _)) = &self.settings_page {
+            self.show_pdf_reader(false, cx);
             return self.sidebar_resize_container(cx)
                 .child(page.clone())
                 .child(self.drawer_resize_handle(&self.state.theme, cx))
@@ -4612,10 +4652,8 @@ impl Render for WorkspaceView {
                             let _ = this.update(app, |this, cx| {
                                 let path = path.canonicalize().unwrap_or(path);
                                 if path.is_file() {
-                                    this.restore_sidebar_path(&path, cx);
-                                    match this.state.load_file(path) {
-                                        Ok(()) => this.on_document_swapped(None, cx),
-                                        Err(e) => this.error_banner = Some(e.to_string()),
+                                    if let Err(err) = this.open_picked_file(path, cx) {
+                                        this.error_banner = Some(err.to_string());
                                     }
                                     cx.notify();
                                     return;
@@ -4719,7 +4757,7 @@ impl Render for WorkspaceView {
             .track_focus(&self.focus_handle)
             .can_drop(|item, _window, _cx| {
                 item.downcast_ref::<ExternalPaths>().is_some_and(|paths| paths.paths().iter().any(|p|
-                    p.is_dir() || zmark_core::file_ops::is_supported_text(p)))
+                    p.is_dir() || crate::is_pdf(p) || zmark_core::file_ops::is_supported_text(p)))
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_external_paths(paths.paths(), window, cx);
@@ -4820,32 +4858,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
                 this.open_settings(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenFileDialog, _window, cx| {
-                if this.workspace_shortcut_blocked() {
-                    return;
-                }
-                let rx = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: None,
-                });
-                cx.spawn(async move |this, app| {
-                    if let Ok(Ok(Some(mut paths))) = rx.await {
-                        if let Some(path) = paths.pop() {
-                            let _ = this.update(app, |this, cx| {
-                                this.restore_sidebar_path(&path, cx);
-                                match this.state.load_file(path) {
-                                    Ok(()) => this.on_document_swapped(None, cx),
-                                    Err(error) => this.error_banner = Some(format!("打开失败：{error}")),
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }
-                })
-                .detach();
-            }))
+            .on_action(cx.listener(|this, _: &OpenFileDialog, _, cx| this.open_file_dialog(cx)))
             .on_action(cx.listener(|this, _: &NewDraft, window, cx| {
                 if !this.workspace_shortcut_blocked() {
                     this.trigger_draft(Some(window), cx);
@@ -4886,7 +4899,9 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::actions::FindInFile, window, cx| {
-                if !this.workspace_shortcut_blocked() {
+                if let Some(reader) = this.focused_pdf_reader() {
+                    reader.find(cx);
+                } else if !this.workspace_shortcut_blocked() {
                     this.open_find(window, cx);
                 }
             }))
@@ -4910,7 +4925,13 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &crate::actions::SourceUndo, window, cx| this.source_command(SourceCommand::Undo, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::SourceRedo, window, cx| this.source_command(SourceCommand::Redo, window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::SourceCopy, window, cx| this.source_command(SourceCommand::Copy, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::SourceCopy, window, cx| {
+                if let Some(reader) = this.focused_pdf_reader() {
+                    reader.copy_selection(cx);
+                } else {
+                    this.source_command(SourceCommand::Copy, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::actions::SourceCut, window, cx| this.source_command(SourceCommand::Cut, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::SourcePaste, window, cx| this.source_command(SourceCommand::Paste, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::SourceSelectAll, window, cx| this.source_command(SourceCommand::SelectAll, window, cx)))
@@ -4986,6 +5007,13 @@ impl Render for WorkspaceView {
                 }
 
                 let mods = event.keystroke.modifiers;
+                if let Some(reader) = this.focused_pdf_reader() {
+                    if mods.secondary(cx) && key.eq_ignore_ascii_case("c") {
+                        reader.copy_selection(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if this.latex.enabled && mods.secondary(cx) && mods.alt && !mods.shift
                     && key.eq_ignore_ascii_case("j") && this.focus_handle.is_focused(window)
                     && this.state.pending_close.is_none() && this.state.pending_remove_root.is_none()

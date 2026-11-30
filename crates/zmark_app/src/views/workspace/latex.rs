@@ -1,8 +1,6 @@
 use super::*;
 use crate::latex::{
-    render_page,
-    sync::{PdfLocation, SourceLocation},
-    Compiler, Pdf, Snapshot,
+    reader::Reader, sync::SourceLocation, Compiler, Inverse, Pdf, ReaderDocument, Snapshot,
 };
 use gpui_component::{
     button::{Button, ButtonVariants},
@@ -25,12 +23,10 @@ pub(super) struct LatexPreview {
     revision: Option<usize>,
     build: Option<BuildTask>,
     pdf: Option<Arc<Pdf>>,
-    page_task: Option<Task<()>>,
-    page: Option<crate::latex::pages::Page>,
-    displayed_pdf: Option<Arc<Pdf>>,
+    reader: Option<Reader>,
+    events: Option<Task<()>>,
     navigation: Option<Task<()>>,
-    marker: Option<(Arc<Pdf>, PdfLocation)>,
-    wanted_page: usize,
+    menu_open: bool,
     error: Option<String>,
     export_pending: bool,
     locate_pending: bool,
@@ -73,10 +69,7 @@ impl WorkspaceView {
         .detach();
     }
 
-    pub(super) fn reset_latex(&mut self, window: Option<&mut Window>, cx: &mut App) {
-        if let Some(page) = self.latex.page.take() {
-            cx.drop_image(page.image, window);
-        }
+    pub(super) fn reset_latex(&mut self) {
         let mode = self.latex.mode;
         self.latex = LatexPreview {
             mode,
@@ -86,7 +79,7 @@ impl WorkspaceView {
 
     pub(super) fn sync_latex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.latex.inspected != self.state.doc().path {
-            self.reset_latex(Some(window), cx);
+            self.reset_latex();
             let path = self.state.doc().path.clone();
             self.latex.enabled = path.as_deref().is_some_and(|p| {
                 let root = self
@@ -132,6 +125,7 @@ impl WorkspaceView {
             ViewMode::Source
         };
         if self.state.view_mode == ViewMode::Source {
+            self.show_pdf_reader(false, cx);
             if self.latex.build.take().is_some() {
                 self.latex.revision = None;
             }
@@ -139,6 +133,33 @@ impl WorkspaceView {
             self.latex.locate_pending = false;
             return;
         }
+        if self.latex.reader.is_none() {
+            if let Some(pdf) = self.latex.pdf.clone() {
+                if self.latex.error.is_none() {
+                    match Reader::new(ReaderDocument::Compiled(pdf), window, cx) {
+                        Ok((reader, mut events)) => {
+                            self.latex.reader = Some(reader);
+                            self.latex.events = Some(cx.spawn_in(window, async move |view, cx| {
+                                use futures::StreamExt;
+                                while let Some(event) = events.next().await {
+                                    let _ = view.update_in(cx, |this, window, cx| {
+                                        this.inverse_search(event, window, cx)
+                                    });
+                                }
+                            }));
+                        }
+                        Err(e) => self.latex.error = Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        self.show_pdf_reader(
+            self.state.pending_close.is_none()
+                && self.state.pending_remove_root.is_none()
+                && !self.latex.menu_open
+                && !self.lightbox.is_open,
+            cx,
+        );
         let revision = self.state.editor.revision;
         if self.latex.build.is_some() || self.latex.revision == Some(revision) {
             return;
@@ -207,7 +228,9 @@ impl WorkspaceView {
                         this.latex.main = Some(pdf.main.clone());
                         let pdf = Arc::new(pdf);
                         this.latex.pdf = Some(pdf.clone());
-                        this.load_latex_page(this.latex.wanted_page.max(1), cx);
+                        if let Some(reader) = &this.latex.reader {
+                            reader.publish(pdf.clone(), cx);
+                        }
                         if current && std::mem::take(&mut this.latex.locate_pending) {
                             this.forward_search(cx);
                         }
@@ -291,48 +314,69 @@ impl WorkspaceView {
             .scroll_to_item_strict(row, ScrollStrategy::Center);
         self.search_focused = false;
         self.preview_focused = false;
+        window.activate_window();
         window.focus(&self.focus_handle, cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
-    fn inverse_search(&mut self, u: f64, v: f64, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(pdf), Some(page)) = (self.latex.displayed_pdf.clone(), &self.latex.page) else {
-            return;
-        };
-        if !pdf.has_sync {
+    pub(super) fn show_pdf_reader(&self, visible: bool, cx: &App) {
+        if let Some(reader) = &self.latex.reader {
+            reader.visible(visible, cx);
+        }
+    }
+
+    pub(super) fn focused_pdf_reader(&self) -> Option<&Reader> {
+        self.latex
+            .reader
+            .as_ref()
+            .filter(|reader| reader.is_focused())
+    }
+
+    fn inverse_search(&mut self, event: Inverse, window: &mut Window, cx: &mut Context<Self>) {
+        let Inverse {
+            pdf,
+            position: mut pos,
+            crop_origin,
+            word,
+        } = event;
+        if self.state.view_mode == ViewMode::Source
+            || !self
+                .latex
+                .pdf
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &pdf))
+        {
             return;
         }
-        let geometry = page.geometry;
-        let (x, y) = geometry.sync_point(u, v);
-        let pos = PdfLocation {
-            page: page.number,
-            x,
-            y,
-        };
         self.latex.navigation = Some(cx.spawn_in(window, async move |view, cx| {
             let input = pdf.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { input.source_at(pos, geometry) })
+                .spawn(async move {
+                    let (left, top) = input.page_origin(pos.page).unwrap_or(crop_origin);
+                    pos.x -= left;
+                    pos.y = top - pos.y;
+                    input.source_at(pos, word)
+                })
                 .await;
             let _ = view.update_in(cx, |this, window, cx| {
                 if this.state.view_mode == ViewMode::Source
                     || !this
                         .latex
-                        .displayed_pdf
+                        .pdf
                         .as_ref()
                         .is_some_and(|p| Arc::ptr_eq(p, &pdf))
-                    || !this
-                        .latex
-                        .page
-                        .as_ref()
-                        .is_some_and(|p| p.number == pos.page)
                 {
                     return;
                 }
                 match result {
-                    Ok(source) => this.jump_to_source(source, window, cx),
+                    Ok(source) => {
+                        if let Some(reader) = &this.latex.reader {
+                            reader.focus_editor(cx);
+                        }
+                        this.jump_to_source(source, window, cx);
+                    }
                     Err(e) => {
                         this.error_banner = Some(e.to_string());
                         cx.notify();
@@ -363,7 +407,16 @@ impl WorkspaceView {
             let input = pdf.clone();
             let result = app
                 .background_executor()
-                .spawn(async move { input.locate(&path, line, col) })
+                .spawn(async move {
+                    input.locate(&path, line, col).map(|mut pos| {
+                        let origin = input.page_origin(pos.page);
+                        if let Some((left, top)) = origin {
+                            pos.x += left;
+                            pos.y = top - pos.y;
+                        }
+                        (pos, origin.is_some())
+                    })
+                })
                 .await;
             let _ = view.update(app, |this, cx| {
                 if this.state.view_mode == ViewMode::Source
@@ -376,54 +429,13 @@ impl WorkspaceView {
                     return;
                 }
                 match result {
-                    Ok(pos) => {
-                        this.latex.marker = Some((pdf, pos));
-                        this.load_latex_page(pos.page, cx);
+                    Ok((pos, absolute)) => {
+                        if let Some(reader) = &this.latex.reader {
+                            reader.jump(pos, absolute, cx);
+                        }
                     }
                     Err(e) => this.error_banner = Some(e.to_string()),
                 }
-                cx.notify();
-            });
-        }));
-    }
-
-    fn load_latex_page(&mut self, number: usize, cx: &mut Context<Self>) {
-        let Some(pdf) = self.latex.pdf.clone() else {
-            return;
-        };
-        self.latex.wanted_page = number;
-        self.latex.page_task = Some(cx.spawn(async move |view, app| {
-            let input = pdf.clone();
-            let result = app
-                .background_executor()
-                .spawn(async move { render_page(&input.path(), number) })
-                .await;
-            let _ = view.update(app, |this, cx| {
-                if this.latex.wanted_page != number
-                    || !this
-                        .latex
-                        .pdf
-                        .as_ref()
-                        .is_some_and(|p| Arc::ptr_eq(p, &pdf))
-                {
-                    return;
-                }
-                match result {
-                    Ok(page) => {
-                        this.latex.wanted_page = page.number;
-                        this.latex.displayed_pdf = Some(pdf.clone());
-                        this.latex.marker = this
-                            .latex
-                            .marker
-                            .take()
-                            .filter(|(p, pos)| Arc::ptr_eq(p, &pdf) && pos.page == page.number);
-                        if let Some(old) = this.latex.page.replace(page) {
-                            cx.drop_image(old.image, None);
-                        }
-                    }
-                    Err(err) => this.latex.error = Some(err.to_string()),
-                }
-                this.latex.page_task = None;
                 cx.notify();
             });
         }));
@@ -484,6 +496,7 @@ impl WorkspaceView {
             .and_then(|p| self.state.preferences.latex_engines.get(p))
             .copied();
         let view = cx.entity().downgrade();
+        let menu_view = view.clone();
         let selector = Button::new("latex-engine")
             .small()
             .ghost()
@@ -545,6 +558,15 @@ impl WorkspaceView {
                     );
                 }
                 menu
+            })
+            .on_open_change(move |open, _, app| {
+                let _ = menu_view.update(app, |this, cx| {
+                    this.latex.menu_open = *open;
+                    if *open {
+                        this.show_pdf_reader(false, cx);
+                    }
+                    cx.notify();
+                });
             });
         let mut buttons = div()
             .flex()
@@ -604,50 +626,11 @@ impl WorkspaceView {
             .text_color(theme.text_muted)
             .text_xs()
             .child("PDF");
-        if let Some(pdf) = &state.displayed_pdf {
+        if let Some(pdf) = &state.pdf {
             bar = bar.child(pdf.engine.label());
         }
         if state.build.is_some() {
             bar = bar.child(self.state.strings.latex_compiling);
-        }
-        if let Some(page) = &state.page {
-            let number = page.number;
-            for (previous, id, glyph, label) in [
-                (true, "pdf-prev", "‹", self.state.strings.previous_page),
-                (false, "pdf-next", "›", self.state.strings.next_page),
-            ] {
-                if !previous {
-                    bar = bar.child(format!("{number} / {}", page.count));
-                }
-                let enabled = if previous {
-                    number > 1
-                } else {
-                    number < page.count
-                };
-                bar = bar.child(
-                    div()
-                        .id(id)
-                        .px_2()
-                        .text_size(px(18.))
-                        .child(glyph)
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| TooltipView {
-                                text: label.to_string(),
-                            })
-                            .into()
-                        })
-                        .when(enabled, |el| {
-                            el.cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.load_latex_page(
-                                        if previous { number - 1 } else { number + 1 },
-                                        cx,
-                                    );
-                                }))
-                        })
-                        .when(!enabled, |el| el.opacity(0.35)),
-                );
-            }
         }
         if state.pdf.as_ref().is_some_and(|pdf| pdf.has_sync) {
             bar = bar.child(render_icon_button(
@@ -668,6 +651,23 @@ impl WorkspaceView {
                     .size(px(14.))
                     .text_color(theme.text_muted),
                 cx.listener(|this, _, _, cx| this.forward_search(cx)),
+            ));
+        }
+        if state.reader.is_some() {
+            bar = bar.child(render_icon_button(
+                "pdf-browser",
+                self.state.strings.pdf_open_browser,
+                false,
+                theme,
+                svg()
+                    .path("icons/maximize.svg")
+                    .size(px(14.))
+                    .text_color(theme.text_muted),
+                cx.listener(|this, _, _, cx| {
+                    if let Some(reader) = &this.latex.reader {
+                        reader.open_in_browser(cx);
+                    }
+                }),
             ));
         }
         bar = bar.child(render_icon_button(
@@ -711,91 +711,14 @@ impl WorkspaceView {
                         .child(err.clone()),
                 )
             })
-            .when_some(state.page.as_ref(), |el, page| {
-                let rect = Rc::new(Cell::new(Bounds::<Pixels>::default()));
-                let measured = rect.clone();
-                let image_size = page.image.size(0);
-                let marker = state
-                    .marker
-                    .as_ref()
-                    .filter(|(pdf, pos)| {
-                        pos.page == page.number
-                            && state
-                                .displayed_pdf
-                                .as_ref()
-                                .is_some_and(|p| Arc::ptr_eq(pdf, p))
-                    })
-                    .map(|(_, pos)| page.geometry.display_point(pos.x, pos.y));
-                let accent = theme.accent;
+            .when_some(state.reader.as_ref(), |el, reader| {
                 el.child(
-                    div().flex_1().min_h_0().w_full().p_2().child(
-                        div()
-                            .relative()
-                            .size_full()
-                            .child(
-                                img(page.image.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                canvas(
-                                    move |bounds, _, _| {
-                                        let page =
-                                            ObjectFit::Contain.get_bounds(bounds, image_size);
-                                        measured.set(page);
-                                        page
-                                    },
-                                    move |_, page, window, _| {
-                                        if let Some((u, v)) = marker.filter(|(u, v)| {
-                                            (0.0..=1.0).contains(u) && (0.0..=1.0).contains(v)
-                                        }) {
-                                            let origin = point(
-                                                page.origin.x + page.size.width * u as f32,
-                                                page.origin.y + page.size.height * v as f32,
-                                            );
-                                            window.paint_quad(
-                                                fill(
-                                                    Bounds::new(
-                                                        origin - point(px(2.), px(9.)),
-                                                        size(px(4.), px(11.)),
-                                                    ),
-                                                    accent,
-                                                )
-                                                .corner_radii(px(2.)),
-                                            );
-                                        }
-                                    },
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                                    if event.click_count != 2
-                                        && !event.modifiers.platform
-                                        && !event.modifiers.control
-                                    {
-                                        return;
-                                    }
-                                    let page = rect.get();
-                                    if !page.contains(&event.position)
-                                        || page.size.width <= px(0.)
-                                        || page.size.height <= px(0.)
-                                    {
-                                        return;
-                                    }
-                                    cx.stop_propagation();
-                                    let delta = event.position - page.origin;
-                                    this.inverse_search(
-                                        (delta.x / page.size.width).into(),
-                                        (delta.y / page.size.height).into(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ),
-                    ),
+                    div()
+                        .relative()
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .child(reader.element(self.state.strings.pdf_open_browser)),
                 )
             })
             .into_any_element()

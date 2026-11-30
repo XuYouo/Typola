@@ -52,13 +52,15 @@ Outline notebooks appear alongside Markdown files in the sidebar with a distinct
 
 ### LaTeX and live PDF preview
 
-Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. A successful build updates the current page. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
+Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. A successful build reloads the PDF at the current reading position and zoom. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
+
+The bundled PDF.js reader fits each page to the pane width and scrolls continuously by default. Drag to select and copy text, use the magnifier to search the document, or jump with the page number, thumbnails, or document outline. **File → Open** also opens an existing PDF in its own reader window.
 
 The engine menu in the top-right corner offers **Auto**, **pdfLaTeX**, **XeLaTeX**, and **LuaLaTeX**. ZMark remembers the selection locally for each main document and its chapters. Auto honors the main file’s `% !TeX program` directive, then checks for a successful build record. Without either it starts with LuaLaTeX and retries recognized engine incompatibilities with a compatible engine.
 
 Double-click PDF text to open its source chapter at the corresponding position. Cmd-click on macOS and Ctrl-click on Windows or Linux also work. Generated content such as equations can map to a source line. To go from the editor to the PDF, click the pin in the PDF toolbar or press `Cmd+Alt+J` (`Ctrl+Alt+J` on Windows and Linux). A marker appears on the matching page.
 
-The project tree shows editable chapters, bibliographies, classes, and styles. Use `% !TeX root = ../main.tex` in a chapter to select the main document. Install a TeX distribution with `latexmk`, the selected engine, and `synctex`. macOS uses the system PDF frameworks. Windows and Linux use Poppler’s `pdfinfo`, `pdftoppm`, and `pdftotext`.
+The project tree shows editable chapters, bibliographies, classes, and styles. Use `% !TeX root = ../main.tex` in a chapter to select the main document. Install a TeX distribution with `latexmk`, the selected engine, and `synctex`. Existing PDFs open without a TeX installation. The embedded reader uses WebKit on macOS, WebView2 on Windows, and WebKitGTK 4.1 on Linux/X11. Native Wayland sessions can open the same reader in the browser. On Windows and Linux, optional Poppler `pdfinfo` improves SyncTeX positioning on cropped pages.
 
 ## Architecture & Tech Stack
 

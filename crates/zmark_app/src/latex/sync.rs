@@ -1,5 +1,5 @@
 //! Query the map belonging to the exact PDF snapshot shown in the preview.
-use super::{pages::Geometry, run, tool, Pdf};
+use super::{run, tool, Pdf};
 use std::{
     io,
     path::{Path, PathBuf},
@@ -14,7 +14,8 @@ pub struct SourceLocation {
     word: Option<Word>,
 }
 
-struct Word {
+#[derive(serde::Deserialize)]
+pub struct Word {
     text: String,
     character: usize,
     before: String,
@@ -92,6 +93,10 @@ fn field<'a>(record: &'a str, key: &str) -> Option<&'a str> {
 }
 
 impl Pdf {
+    pub fn page_origin(&self, page: usize) -> Option<(f64, f64)> {
+        super::pages::media_origin(&self.path(), page)
+    }
+
     fn query(&self, action: &str, args: &[&std::ffi::OsStr]) -> io::Result<String> {
         run(
             tool("synctex")?
@@ -117,7 +122,7 @@ impl Pdf {
         (path.starts_with(&self.base) && is_latex_source(&path) && path.is_file()).then_some(path)
     }
 
-    pub fn source_at(&self, pos: PdfLocation, geometry: Geometry) -> io::Result<SourceLocation> {
+    pub fn source_at(&self, pos: PdfLocation, word: Option<Word>) -> io::Result<SourceLocation> {
         let mut arg = std::ffi::OsString::from(format!("{}:{:.4}:{:.4}:", pos.page, pos.x, pos.y));
         arg.push(self.path());
         let output = self.query("edit", &["-o".as_ref(), &arg])?;
@@ -142,7 +147,7 @@ impl Pdf {
                 path,
                 line,
                 column,
-                word: clicked_word(&self.path(), pos, geometry),
+                word,
             });
         }
         Err(io::Error::other(
@@ -179,138 +184,4 @@ impl Pdf {
             "SyncTeX: no PDF position for this source line",
         ))
     }
-}
-
-#[cfg(target_os = "macos")]
-#[link(name = "PDFKit", kind = "framework")]
-extern "C" {}
-
-#[cfg(target_os = "macos")]
-fn clicked_word(path: &Path, pos: PdfLocation, geom: Geometry) -> Option<Word> {
-    use cocoa::{
-        base::{id, nil, NO},
-        foundation::{NSPoint, NSRange, NSRect, NSString},
-    };
-    use objc::{class, msg_send, sel, sel_impl};
-    use std::{
-        ffi::{CStr, CString},
-        os::unix::ffi::OsStrExt,
-    };
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let (x, y) = geom.pdf_point(pos.x, pos.y);
-    objc::rc::autoreleasepool(|| unsafe {
-        let url: id = msg_send![class!(NSURL), fileURLWithFileSystemRepresentation:path.as_ptr() isDirectory:NO relativeToURL:nil];
-        let alloc: id = msg_send![class!(PDFDocument), alloc];
-        let doc: id = msg_send![alloc, initWithURL:url];
-        let doc: id = msg_send![doc, autorelease];
-        let page: id = msg_send![doc, pageAtIndex:pos.page-1];
-        if page == nil {
-            return None;
-        }
-        let point = NSPoint::new(x, y);
-        let selected: id = msg_send![page, selectionForWordAtPoint:point];
-        let ranges: usize = msg_send![selected, numberOfTextRangesOnPage:page];
-        if ranges == 0 {
-            return None;
-        }
-        let string: id = msg_send![selected, string];
-        if string == nil {
-            return None;
-        }
-        let utf8 = string.UTF8String();
-        if utf8.is_null() {
-            return None;
-        }
-        let text = CStr::from_ptr(utf8).to_str().ok()?.to_owned();
-        let range: NSRange = msg_send![selected, rangeAtIndex:0usize onPage:page];
-        let mut utf16 = 0;
-        let mut character = 0;
-        // PDFKit's characterIndexAtPoint uses a different order on some
-        // multi-column pages. The word selection and its subranges share an order.
-        for (i, ch) in text.chars().take(256).enumerate() {
-            let len = ch.len_utf16() as _;
-            if utf16 + len > range.length {
-                break;
-            }
-            let glyph_range = NSRange::new(range.location + utf16, len);
-            let glyph: id = msg_send![page, selectionForRange:glyph_range];
-            let bounds: NSRect = msg_send![glyph, boundsForPage:page];
-            if x >= bounds.origin.x
-                && x <= bounds.origin.x + bounds.size.width
-                && y >= bounds.origin.y
-                && y <= bounds.origin.y + bounds.size.height
-            {
-                character = i;
-                break;
-            }
-            utf16 += len;
-        }
-        let full: id = msg_send![page, string];
-        let context = |r: NSRange| -> String {
-            let part: id = msg_send![full,substringWithRange:r];
-            let utf8 = part.UTF8String();
-            if utf8.is_null() {
-                String::new()
-            } else {
-                CStr::from_ptr(utf8).to_string_lossy().into_owned()
-            }
-        };
-        let length: cocoa::foundation::NSUInteger = msg_send![full, length];
-        let start = range.location.saturating_sub(80);
-        let end = range.location.saturating_add(range.length);
-        let (before, after) = if end <= length {
-            (
-                context(NSRange::new(start, range.location - start)),
-                context(NSRange::new(end, (length - end).min(80))),
-            )
-        } else {
-            (String::new(), String::new())
-        };
-        Some(Word {
-            text,
-            character,
-            before,
-            after,
-        })
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clicked_word(path: &Path, pos: PdfLocation, geom: Geometry) -> Option<Word> {
-    // pdftotext's bounding boxes use the displayed media box at 72 dpi.
-    let (x, y) = geom.display_media_point(pos.x, pos.y);
-    let page = pos.page.to_string();
-    let xml = run(
-        tool("pdftotext")
-            .ok()?
-            .args(["-f", &page, "-l", &page, "-bbox"])
-            .arg(path)
-            .arg("-"),
-        &AtomicBool::new(false),
-    )
-    .ok()?;
-    let doc = roxmltree::Document::parse_with_options(
-        &xml,
-        roxmltree::ParsingOptions {
-            allow_dtd: true,
-            ..Default::default()
-        },
-    )
-    .ok()?;
-    doc.descendants()
-        .filter(|n| n.has_tag_name("word"))
-        .find_map(|n| {
-            let edge = |name| n.attribute(name)?.parse::<f64>().ok();
-            let (left, top, right, bottom) =
-                (edge("xMin")?, edge("yMin")?, edge("xMax")?, edge("yMax")?);
-            if x < left || x > right || y < top || y > bottom {
-                return None;
-            }
-            Some(Word {
-                text: n.text()?.to_owned(),
-                character: 0,
-                before: String::new(),
-                after: String::new(),
-            })
-        })
 }

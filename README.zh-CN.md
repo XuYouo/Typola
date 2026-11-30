@@ -49,13 +49,15 @@
 
 ### LaTeX 与实时 PDF 预览
 
-打开已有的 `.tex`，或从侧栏的「＋」选择「新建 LaTeX 文档」。标题栏的源码、双栏、预览图标分别用于编辑源码、对照 PDF 和单独阅读 PDF。在双栏中停笔约 350 毫秒后，ZMark 会将未保存的修改交给本机 `latexmk`。成功后自动刷新当前页，编译出错时显示诊断并保留上一版 PDF。点击下载图标可选择 PDF 的导出位置。
+打开已有的 `.tex`，或从侧栏的「＋」选择「新建 LaTeX 文档」。标题栏的源码、双栏、预览图标分别用于编辑源码、对照 PDF 和单独阅读 PDF。在双栏中停笔约 350 毫秒后，ZMark 会将未保存的修改交给本机 `latexmk`。成功后自动刷新 PDF，并保留阅读位置和缩放比例，编译出错时显示诊断并保留上一版 PDF。点击下载图标可选择 PDF 的导出位置。
+
+内置 PDF.js 阅读器默认适合栏宽，可以连续上下滚动。拖选正文即可复制，点击放大镜可搜索全文，也可通过页码、缩略图和文档大纲跳转。「文件 → 打开」可以在独立窗口中阅读已有的 PDF。
 
 右上角的引擎菜单可为当前主文档选择「自动」、pdfLaTeX、XeLaTeX 或 LuaLaTeX。选择会保存在本机，同一工程的章节共用该设置。「自动」优先读取主文件的 `% !TeX program = xelatex` 等声明，再参考成功编译记录。没有记录时先用 LuaLaTeX，遇到可识别的引擎兼容错误会换用相应引擎。
 
 双击 PDF 正文可以打开对应的章节并将光标移到源码。macOS 也支持 ⌘ 单击，Windows 和 Linux 支持 Ctrl 单击。公式、宏展开等位置按 SyncTeX 映射到源行。要从源码返回 PDF，点击 PDF 工具栏的图钉，或按 `⌘⌥J`（Windows、Linux 为 `Ctrl+Alt+J`），对应页面会显示定位标记。
 
-LaTeX 工程侧栏显示章节、参考文献、文档类和样式等源文件。多文件项目可在章节顶部写 `% !TeX root = ../main.tex`。编译和双向定位需要包含 `latexmk`、所选引擎和 `synctex` 的 TeX 发行版。macOS 使用系统 PDF 框架。Windows 和 Linux 使用 Poppler 的 `pdfinfo`、`pdftoppm` 和 `pdftotext`。
+LaTeX 工程侧栏显示章节、参考文献、文档类和样式等源文件。多文件项目可在章节顶部写 `% !TeX root = ../main.tex`。编译和双向定位需要包含 `latexmk`、所选引擎和 `synctex` 的 TeX 发行版。直接阅读已有 PDF 无需安装 TeX。内嵌阅读器在 macOS 使用 WebKit，在 Windows 使用 WebView2，在 Linux/X11 使用 WebKitGTK 4.1。原生 Wayland 会话可在浏览器中打开同一阅读器。Windows 和 Linux 可选装 Poppler 的 `pdfinfo`，用于校正裁剪过的页面上的 SyncTeX 坐标。
 
 ## 架构与技术栈
 
