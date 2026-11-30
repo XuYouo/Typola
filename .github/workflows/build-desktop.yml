@@ -65,7 +65,7 @@ jobs:
             libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libxcursor-dev \
             libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev \
-            libgles2-mesa-dev libvulkan-dev
+            libgles2-mesa-dev libvulkan-dev libwebkit2gtk-4.1-dev
 
       - name: Verify native filesystem safety
         shell: bash
@@ -136,7 +136,7 @@ jobs:
           Maintainer: ZMark
           Description: ZMark Markdown reader and editor
            GPU-accelerated Markdown reader and editor built with Rust and GPUI.
-          Depends: libc6, libgcc-s1, libstdc++6, libx11-6, libxcb1, libxkbcommon0, libwayland-client0, libvulkan1
+          Depends: libc6, libgcc-s1, libstdc++6, libx11-6, libxcb1, libxkbcommon0, libwayland-client0, libvulkan1, libwebkit2gtk-4.1-0
           EOF
           dpkg-deb --build --root-owner-group "$PKG" \
             "ZMark-${VERSION}-linux-${ARCH}.deb"

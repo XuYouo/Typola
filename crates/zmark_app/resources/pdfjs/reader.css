@@ -1,0 +1,17 @@
+/* ZMark owns document opening, editing and compilation. PDF.js owns reading. */
+#editorModeButtons,
+#editorModeSeparator,
+#secondaryOpenFile {
+  display: none !important;
+}
+.zmark-source-marker {
+  position: absolute;
+  z-index: 6;
+  pointer-events: none;
+  width: 4px;
+  height: 1.1em;
+  margin-top: -1em;
+  border-radius: 2px;
+  background: #ec633b;
+  box-shadow: 0 0 0 3px #ec633b44;
+}

@@ -13,8 +13,15 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
+BUILD_ARGS=(--release -p zmark_app)
+case "${1:-}" in
+    "") ;;
+    --install) BUILD_ARGS+=(--features local-install) ;;
+    *) echo "usage: $0 [--install]" >&2; exit 2 ;;
+esac
+
 echo "==> Building $APP_NAME $VERSION release binary..."
-cargo build --release -p zmark_app
+cargo build "${BUILD_ARGS[@]}"
 
 echo "==> Creating macOS App Bundle layout at $BUNDLE_DIR..."
 rm -rf "$BUNDLE_DIR"
@@ -65,6 +72,8 @@ cat << EOF > "$BUNDLE_DIR/Contents/Info.plist"
     <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
+    <key>NSAppTransportSecurity</key>
+    <dict><key>NSAllowsLocalNetworking</key><true/></dict>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
@@ -84,6 +93,29 @@ cat << EOF > "$BUNDLE_DIR/Contents/Info.plist"
                 <string>public.plain-text</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>PDF Document</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key><array><string>com.adobe.pdf</string></array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>LaTeX Source</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.tug.tex</string>
+                <string>org.tug.ltx</string>
+                <string>org.tug.tex.bibtex</string>
+                <string>org.tug.sty</string>
+                <string>org.tug.cls</string>
+                <string>org.tug.bst</string>
+            </array>
+        </dict>
     </array>
 </dict>
 </plist>
@@ -93,11 +125,10 @@ echo "==> Applying Ad-Hoc signature to the staging bundle..."
 codesign --force --deep --sign - "$BUNDLE_DIR"
 codesign --verify --deep --strict "$BUNDLE_DIR"
 
-case "${1:-}" in
-    "") echo "==> $APP_NAME $VERSION bundle ready at $BUNDLE_DIR"; exit 0 ;;
-    --install) ;;
-    *) echo "usage: $0 [--install]" >&2; exit 2 ;;
-esac
+if [ "${1:-}" != "--install" ]; then
+    echo "==> $APP_NAME $VERSION bundle ready at $BUNDLE_DIR"
+    exit 0
+fi
 
 # Never replace a running bundle. pgrep exit 1 means "not running"; any other
 # failure is treated as an error instead of guessing.

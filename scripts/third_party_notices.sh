@@ -13,6 +13,7 @@ fi
 
 mkdir -p "$OUT"
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$ROOT/crates/zmark_app/assets/icons/LICENSE-LUCIDE" "$OUT/"
+cp "$ROOT/crates/zmark_app/resources/pdfjs/LICENSE" "$OUT/LICENSE-PDFJS"
 NOTICES="$OUT/THIRD-PARTY-NOTICES.html"
 # cargo about takes ~20 s; skip it while Cargo.lock and the config are unchanged.
 if [ -s "$NOTICES" ] && [ "$NOTICES" -nt "$ROOT/Cargo.lock" ] && [ "$NOTICES" -nt "$ROOT/about.toml" ] \

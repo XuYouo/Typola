@@ -1,4 +1,5 @@
 mod wallpaper;
+use super::sidebar_layout;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::Sizable as _;
@@ -118,7 +119,8 @@ impl SettingsColors for ThemeColors {
     }
 }
 
-pub struct SettingsWindowView {
+pub struct SettingsPage {
+    pub(super) focus_handle: FocusHandle,
     pub workspace: WeakEntity<WorkspaceView>,
     pub current_tab: SettingsTab,
     pub preferences: Preferences,
@@ -141,56 +143,48 @@ pub struct SettingsWindowView {
     font_selects: Option<(Entity<FontSelectState>, Entity<FontSelectState>, &'static I18nStrings)>,
     font_select_subs: Vec<Subscription>,
     wallpaper_ui: wallpaper::WallpaperSettings,
+    #[cfg(target_os = "macos")]
+    glass_slider: Option<Entity<gpui_component::slider::SliderState>>,
 }
 
-impl SettingsWindowView {
+impl SettingsPage {
     pub fn new(
-        workspace: WeakEntity<WorkspaceView>,
-        current_tab: SettingsTab,
-        preferences: Preferences,
-        theme: ThemeColors,
-        strings: &'static I18nStrings,
+        workspace: &Entity<WorkspaceView>,
+        source: &WorkspaceView,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(ws) = workspace.upgrade() {
-            cx.observe(&ws, |this, ws, cx| {
-                let ws_ref = ws.read(cx);
-                if this.preferences.font_family != ws_ref.state.preferences.font_family
-                    || this.preferences.code_font_family != ws_ref.state.preferences.code_font_family {
-                    this.font_selects = None;
-                    this.font_select_subs.clear();
-                }
-                this.preferences = ws_ref.state.preferences.clone();
-                this.current_tab = ws_ref.state.settings_tab;
-                this.theme = ws_ref.state.theme.clone();
-                this.strings = ws_ref.state.strings;
-                this.update_status = ws_ref.update_status.clone();
-                this.update_enabled = ws_ref.update_config.enabled;
-                this.update_reason = ws_ref.update_config.disabled_reason.clone();
-                cx.notify();
-            })
-            .detach();
-        }
-        let (update_status, update_enabled, update_reason) = workspace
-            .upgrade()
-            .map(|ws| {
-                let ws = ws.read(cx);
-                (
-                    ws.update_status.clone(),
-                    ws.update_config.enabled,
-                    ws.update_config.disabled_reason.clone(),
-                )
-            })
-            .unwrap_or((UpdateStatus::Idle, false, None));
+        cx.observe(workspace, |this, ws, cx| {
+            let ws_ref = ws.read(cx);
+            if this.current_tab == SettingsTab::Shortcuts && ws_ref.state.settings_tab != SettingsTab::Shortcuts {
+                this.stop_recording_shortcut();
+                this.shortcut_conflict = None;
+                this.shortcut_notice = None;
+            }
+            if this.preferences.font_family != ws_ref.state.preferences.font_family
+                || this.preferences.code_font_family != ws_ref.state.preferences.code_font_family {
+                this.font_selects = None;
+                this.font_select_subs.clear();
+            }
+            this.preferences = ws_ref.state.preferences.clone();
+            this.current_tab = ws_ref.state.settings_tab;
+            this.theme = ws_ref.state.theme.clone();
+            this.strings = ws_ref.state.strings;
+            this.update_status = ws_ref.update_status.clone();
+            this.update_enabled = ws_ref.update_config.enabled;
+            this.update_reason = ws_ref.update_config.disabled_reason.clone();
+            cx.notify();
+        })
+        .detach();
         Self {
-            workspace,
-            current_tab,
-            preferences,
-            theme,
-            strings,
-            update_status,
-            update_enabled,
-            update_reason,
+            focus_handle: cx.focus_handle(),
+            workspace: workspace.downgrade(),
+            current_tab: source.state.settings_tab,
+            preferences: source.state.preferences.clone(),
+            theme: source.state.theme.clone(),
+            strings: source.state.strings,
+            update_status: source.update_status.clone(),
+            update_enabled: source.update_config.enabled,
+            update_reason: source.update_config.disabled_reason.clone(),
             editing_custom_dark: None,
             resolved_effective_dark: false,
             custom_syntax_expanded: false,
@@ -204,7 +198,41 @@ impl SettingsWindowView {
             font_selects: None,
             font_select_subs: Vec::new(),
             wallpaper_ui: wallpaper::WallpaperSettings::default(),
+            #[cfg(target_os = "macos")]
+            glass_slider: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn render_glass_setting(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_component::slider::{Slider, SliderEvent, SliderState};
+
+        let strength = self.preferences.sidebar_glass;
+        let slider = self.glass_slider.get_or_insert_with(|| {
+            let slider = cx.new(|_| SliderState::new()
+                .min(0.).max(100.).step(1.).default_value(f32::from(strength)));
+            cx.subscribe(&slider, |this, _, event: &SliderEvent, cx| {
+                let (value, persist) = match event {
+                    // Accessibility steps emit Change without a following Release.
+                    SliderEvent::Change(value) => (value, !cx.has_active_drag()),
+                    SliderEvent::Release(value) => (value, true),
+                };
+                let strength = value.start().round() as u8;
+                let _ = this.workspace.update(cx, |ws, cx| {
+                    ws.state.preferences.sidebar_glass = strength;
+                    if persist { ws.state.save_preferences(); }
+                    cx.notify();
+                });
+            }).detach();
+            slider
+        });
+        render_setting_group(None, vec![render_setting_row(
+            self.strings.sidebar_glass, None,
+            div().flex().items_center().gap_2()
+                .child(div().w(px(120.)).child(Slider::new(slider).accessibility_label(self.strings.sidebar_glass)))
+                .child(div().w(px(36.)).child(format!("{strength}%"))),
+            &self.theme,
+        ).into_any_element()], &self.theme).into_any_element()
     }
 
     /// Builds the font pickers from the installed families, and rebuilds them
@@ -509,7 +537,7 @@ impl SettingsWindowView {
     }
 }
 
-impl Render for SettingsWindowView {
+impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_sys_dark = matches!(
             window.appearance(),
@@ -545,6 +573,11 @@ impl Render for SettingsWindowView {
         let wallpaper_section = if self.current_tab == SettingsTab::Appearance {
             Some(self.render_wallpaper_settings(window, cx))
         } else { None };
+        #[cfg(target_os = "macos")]
+        let glass_setting = (self.current_tab == SettingsTab::Appearance)
+            .then(|| self.render_glass_setting(cx));
+        #[cfg(not(target_os = "macos"))]
+        let glass_setting = None;
         let current_tab = self.current_tab;
         let current_mode = self.preferences.theme;
         let current_palette = self.preferences.palette.clone();
@@ -579,14 +612,14 @@ impl Render for SettingsWindowView {
         };
 
         let workspace_for_welcome = self.workspace.clone();
-        let on_restore_welcome = move |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+        let on_restore_welcome = move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
             if let Some(ws) = workspace_for_welcome.upgrade() {
-                ws.update(cx, |ws, cx| ws.restore_welcome_guide(cx));
+                ws.update(cx, |ws, cx| ws.restore_welcome_guide(window, cx));
             }
         };
 
         let view_tab = cx.entity().clone();
-        let on_set_tab = Arc::new(move |tab: SettingsTab, _window: &mut Window, cx: &mut App| {
+        let on_set_tab = Arc::new(move |tab: SettingsTab, window: &mut Window, cx: &mut App| {
             view_tab.update(cx, |this, cx| {
                 if tab != SettingsTab::Shortcuts {
                     this.stop_recording_shortcut();
@@ -594,6 +627,7 @@ impl Render for SettingsWindowView {
                     this.shortcut_notice = None;
                 }
                 this.current_tab = tab;
+                window.refresh();
                 if let Some(ws) = this.workspace.upgrade() {
                     ws.update(cx, |ws, cx| { ws.state.set_settings_tab(tab); cx.notify(); });
                 }
@@ -832,10 +866,15 @@ impl Render for SettingsWindowView {
             });
         });
 
+        let sidebar_width = sidebar_layout::width(self.preferences.drawer_width, f32::from(window.viewport_size().width));
+        let show_caption = cfg!(target_os = "windows") && !window.is_fullscreen();
         div()
+            .id("settings_page")
+            .debug_selector(|| "settings_page".into())
+            .track_focus(&self.focus_handle)
             .size_full()
             .relative()
-            .bg(theme.bg)
+            .bg(sidebar_layout::backdrop(&theme, self.preferences.sidebar_glass))
             .text_color(theme.text_primary)
             .flex()
             .flex_row()
@@ -849,18 +888,24 @@ impl Render for SettingsWindowView {
             }))
             // Left Sidebar Navigation (Edge-to-Edge full height with traffic-lights safe insets)
             .child(
-                div()
-                    .w(px(160.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .bg(theme.bg)
-                    .pt(px(36.))
+                sidebar_layout::sidebar(sidebar_width, &theme)
                     .px_2()
                     .pb_2()
                     .flex()
                     .flex_col()
+                    .child(div().h(px(36.)).flex_shrink_0()
+                        .when(cfg!(target_os = "macos") && !window.is_fullscreen(), |el| {
+                            el.ml(px(76.)).window_control_area(WindowControlArea::Drag)
+                                .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+                        }))
+                    .child(div().pb_2().mb_2().border_b_1().border_color(theme.border)
+                        .child(render_nav_item(
+                            strings.back_to_main, "icons/arrow-left.svg", false, &theme,
+                            cx.listener(|this, _, window, cx| {
+                                this.stop_recording_shortcut();
+                                let _ = this.workspace.update(cx, |ws, cx| ws.close_settings(window, cx));
+                            }),
+                        ).debug_selector(|| "settings_back".into())))
                     .child(div().relative().flex().flex_col().gap_1()
                     .child(crate::views::slide_thumb::SlideThumb::new(
                         "settings_nav_thumb",
@@ -872,7 +917,7 @@ impl Render for SettingsWindowView {
                             SettingsTab::About => 4,
                         },
                         crate::views::slide_thumb::SlotLayout::Column { height: 32.0 },
-                        div().size_full().rounded(px(tk::RADIUS)).bg(theme.control_selection_bg()),
+                        div().size_full().rounded(px(tk::RADIUS)).bg(sidebar_layout::selection_fill(&theme)),
                     ).gap(4.0))
                     .child(render_nav_item(
                         strings.appearance,
@@ -927,13 +972,11 @@ impl Render for SettingsWindowView {
             )
             // Right Content Panel
             .child(
-                div()
-                    .id("settings_content_scroll")
-                    .flex_1()
-                    .h_full()
-                    .p_6()
-                    .when(cfg!(target_os = "windows"), |el| el.pt(px(36.)))
-                    .bg(theme.surface)
+                sidebar_layout::content_panel("settings_content_panel", &theme, sidebar_layout::PANEL_RADIUS)
+                    .flex().flex_col().overflow_hidden()
+                    .when(show_caption, |el| el.pt(px(32.)))
+                    .child(div().id("settings_content_scroll").flex_1().min_h(px(0.)).p_6()
+                    .when(show_caption, |el| el.pt(px(4.)))
                     .overflow_y_scroll()
                     // About keeps the title's space (so content starts at the same
                     // height on every page) but hides the text.
@@ -956,6 +999,7 @@ impl Render for SettingsWindowView {
                         SettingsTab::Appearance => render_appearance_tab(
                             font_selects,
                             wallpaper_section,
+                            glass_setting,
                             current_mode,
                             &current_palette,
                             effective_dark,
@@ -1082,9 +1126,9 @@ impl Render for SettingsWindowView {
                             on_restore_welcome,
                         )
                         .into_any_element(),
-                    }),
+                    })),
             )
-            .when(cfg!(target_os = "windows"), |el| {
+            .when(show_caption, |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1093,11 +1137,6 @@ impl Render for SettingsWindowView {
                         .right_0()
                         .h(px(32.))
                         .flex()
-                        // Opaque bar: settings content scrolls under the caption buttons
-                        // and would otherwise show through and overlap them.
-                        .bg(theme.bg)
-                        .border_b_1()
-                        .border_color(theme.border)
                         .child(div().flex_1().h_full().occlude().window_control_area(WindowControlArea::Drag))
                         .child(crate::views::workspace::render_window_controls(&theme)),
                 )
@@ -1111,11 +1150,12 @@ fn render_nav_item<F>(
     active: bool,
     theme: &ThemeColors,
     handler: F,
-) -> impl IntoElement
+) -> Stateful<Div>
 where
-    F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    F: Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 {
     let base = div()
+        .id(icon_path)
         .px_2p5()
         .h(px(32.))
         .rounded(px(tk::RADIUS))
@@ -1124,27 +1164,16 @@ where
         .items_center()
         .gap_2()
         .text_size(px(tk::TEXT_LABEL))
-        .on_mouse_down(MouseButton::Left, handler);
+        .on_click(handler);
 
-    let icon_color = if active {
-        theme.selection_text()
-    } else {
-        theme.text_muted
-    };
-    let icon = svg().path(icon_path).size(px(16.)).text_color(icon_color);
-
-    if active {
-        // The fill is the sliding `SlideThumb` behind the list.
-        base.font_weight(FontWeight::MEDIUM)
-            .text_color(theme.selection_text())
-            .child(div().flex_shrink_0().child(icon))
-            .child(div().flex_1().min_w(px(0.)).whitespace_normal().child(title))
-    } else {
-        base.text_color(theme.text_muted)
-            .hover(|s| s.bg(theme.hover_bg()).text_color(theme.text_primary))
-            .child(div().flex_shrink_0().child(icon))
-            .child(div().flex_1().min_w(px(0.)).whitespace_normal().child(title))
-    }
+    // The sliding fill can animate. The label's weight belongs to the
+    // selected tab in this frame, independently of the pointer or animation.
+    let color = if active { theme.selection_text() } else { theme.text_muted };
+    let weight = if active { FontWeight::MEDIUM } else { FontWeight::NORMAL };
+    base.text_color(color)
+        .when(!active, |el| el.hover(|s| s.bg(sidebar_layout::hover_fill(theme))))
+        .child(div().flex_shrink_0().child(svg().path(icon_path).size(px(16.)).text_color(color)))
+        .child(div().flex_1().min_w(px(0.)).whitespace_normal().font_weight(weight).child(title))
 }
 
 /// Section heading shared by every settings page.
@@ -1652,6 +1681,7 @@ fn render_font_group(
 fn render_appearance_tab(
     font_selects: Option<(Entity<FontSelectState>, Entity<FontSelectState>)>,
     wallpaper_section: Option<AnyElement>,
+    glass_setting: Option<AnyElement>,
     current_mode: ThemeMode,
     current_palette: &str,
     effective_dark: bool,
@@ -1699,6 +1729,7 @@ fn render_appearance_tab(
                 )),
             theme,
         ))
+        .when_some(glass_setting, |el, setting| el.child(setting))
         .child(
             div()
                 .flex()
@@ -2031,7 +2062,7 @@ pub fn shortcut_rows(strings: &I18nStrings) -> [(String, String); 5] {
     [
         (hint("O"), strings.open_file.to_string()),
         (hint("S"), strings.save_file.to_string()),
-        (format!("⇧{}", hint("E")), strings.export_html.to_string()),
+        (format!("⇧{}", hint("E")), strings.export_document.to_string()),
         (hint("B"), strings.directory_drawer.to_string()),
         (hint(","), strings.settings.to_string()),
     ]

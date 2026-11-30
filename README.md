@@ -50,6 +50,18 @@
 
 Outline notebooks appear alongside Markdown files in the sidebar with a distinct outline icon; click a file to edit it directly. Sidebar file labels hide extensions and metadata companions. Create a notebook from the sidebar “+” or a folder's context menu. The native editor supports nesting, folding, zoom, branch reordering, tasks, stars, links/backlinks and mirrors within a notebook, search, daily journal nodes, and Markdown/OPML import and export. Notes use a readable `.md` file with a companion `.md.zmark.json` for node identities and metadata; move both files together. See [format, interaction guide and current scope](docs/adr/0044-file-backed-outliner.md).
 
+### LaTeX and live PDF preview
+
+Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. While PDF.js renders the visible pages from a successful build, the previous PDF stays on screen. The reader swaps them at the same reading position and zoom. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
+
+The bundled PDF.js reader fits each page to the pane width and scrolls continuously by default. Drag to select and copy text, use the magnifier to search the document, or jump with the page number, thumbnails, or document outline. **File → Open** also opens an existing PDF in its own reader window.
+
+The engine menu in the top-right corner offers **Auto**, **pdfLaTeX**, **XeLaTeX**, and **LuaLaTeX**. ZMark remembers the selection locally for each main document and its chapters. Auto honors the main file’s `% !TeX program` directive, then checks for a successful build record. Without either it starts with LuaLaTeX and retries recognized engine incompatibilities with a compatible engine.
+
+Double-click PDF text to open its source chapter at the corresponding position. Cmd-click on macOS and Ctrl-click on Windows or Linux also work. Generated content such as equations can map to a source line. To go from the editor to the PDF, click the pin in the PDF toolbar or press `Cmd+Alt+J` (`Ctrl+Alt+J` on Windows and Linux). A marker appears on the matching page.
+
+The project tree shows editable chapters, bibliographies, classes, and styles. Use `% !TeX root = ../main.tex` in a chapter to select the main document. Install a TeX distribution with `latexmk`, the selected engine, and `synctex`. Existing PDFs open without a TeX installation. The embedded reader uses WebKit on macOS, WebView2 on Windows, and WebKitGTK 4.1 on Linux/X11. Native Wayland sessions can open the same reader in the browser. On Windows and Linux, optional Poppler `pdfinfo` improves SyncTeX positioning on cropped pages.
+
 ## Architecture & Tech Stack
 
 ```mermaid
@@ -115,6 +127,8 @@ Download installers directly from [GitHub Releases](https://github.com/271619054
 
 ## Default Keyboard Shortcuts
 
+Settings opens in the main window. Select **Back to workspace** at the top of the settings sidebar to return to your document. Drag the sidebar divider on either page to adjust the shared width. On macOS, **Settings → Appearance → Sidebar glass intensity** controls how much of the background behind the window shows through.
+
 Every shortcut below can be inspected and rebound interactively in **Settings → Shortcuts** (click any key pill to record, `Backspace` to clear, `Esc` to cancel):
 
 | Action | macOS | Windows / Linux |
@@ -159,6 +173,7 @@ Platform build dependencies (such as Ubuntu `wayland` / `x11` / `fontconfig` lib
   ```sh
   ./scripts/bundle_macos.sh --install
   ```
+  Local development installs check for stable releases only when you choose **Check for updates** in **About**, even if a stable update was previously downloaded.
 - **Full pre-release verification gate (workspace tests + Phase H/I observation tests + bundle)**:
   ```sh
   ./scripts/full_gate.sh --bundle

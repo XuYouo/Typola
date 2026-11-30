@@ -112,6 +112,7 @@ fn position_in_lines(lines: &[String], mut offset: usize) -> (usize, usize) {
 impl WorkspaceView {
     pub fn source_accepts_input(&self, window: &Window, cx: &App) -> bool {
         self.state.doc().outline.is_none()
+            && self.focused_pdf_reader().is_none()
             && !self.sidebar_busy
             && self.state.active.is_some()
             && if self.block_edit.is_some() {
@@ -295,6 +296,8 @@ impl WorkspaceView {
             self.exit_block_edit(cx);
         }
         if self.state.editor.revision != revision {
+            // Text input services can query the new buffer before the next paint.
+            self.active_source_rows().lock().unwrap().clear();
             self.state.mark_editor_dirty();
             self.schedule_parse(cx);
             self.trigger_auto_save(cx);
@@ -611,6 +614,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(reader) = self.focused_pdf_reader() {
+            reader.focus_editor(cx);
+        }
         if self.source_composition.is_some() {
             self.cancel_source_composition();
             self.end_source_drag();
@@ -1339,18 +1345,19 @@ impl EntityInputHandler for WorkspaceView {
         if start > end {
             return Vec::new();
         }
-        self.active_source_rows()
-            .lock()
-            .unwrap()
-            .iter()
+        let Ok(rows) = self.active_source_rows().try_lock() else {
+            return Vec::new();
+        };
+        rows.iter()
             .filter_map(|row| {
                 let a = start.max(row.offset);
                 let b = end.min(row.offset + row.visual.char_len);
                 if a > b || (a == b && start != end) {
                     return None;
                 }
-                let x0 = row.positions[a - row.offset];
-                let x1 = row.positions[b - row.offset];
+                // AppKit may request a new UTF-16 range before the row is reshaped.
+                let x0 = *row.positions.get(a - row.offset)?;
+                let x1 = *row.positions.get(b - row.offset)?;
                 Some(Bounds::new(
                     point(row.bounds.left() + px(x0.min(x1)), row.bounds.top()),
                     size(px((x1 - x0).abs().max(2.)), row.bounds.size.height),
@@ -1384,7 +1391,10 @@ impl EntityInputHandler for WorkspaceView {
         } else {
             rects.into_iter().next()
         };
-        first_rect.or_else(|| self.source_composition.as_ref().and(self.source_ime_caret))
+        if first_rect.is_none() && (insertion || self.source_composition.is_some()) {
+            return self.source_ime_caret;
+        }
+        first_rect
     }
 
     fn character_index_for_point(

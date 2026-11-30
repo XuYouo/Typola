@@ -416,6 +416,8 @@ fn default_auto_save_delay() -> u64 {
     1000
 }
 
+fn default_sidebar_glass() -> u8 { 60 }
+
 fn default_drawer_width() -> f32 {
     DEFAULT_DRAWER_WIDTH
 }
@@ -483,8 +485,27 @@ impl WallpaperPreferences {
     }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LatexEngine {
+    #[serde(rename = "pdflatex")]
+    Pdf,
+    #[serde(rename = "xelatex")]
+    Xe,
+    #[serde(rename = "lualatex")]
+    Lua,
+}
+
+impl LatexEngine {
+    pub fn label(self) -> &'static str {
+        match self { Self::Pdf => "pdfLaTeX", Self::Xe => "XeLaTeX", Self::Lua => "LuaLaTeX" }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Preferences {
+    /// Explicit compiler overrides keyed by the main TeX document.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub latex_engines: BTreeMap<PathBuf, LatexEngine>,
     /// Body and interface font family; `""` or `"system-ui"` keeps the platform default.
     pub font_family: String,
     /// Code block and source editor font family; `""` keeps the platform default.
@@ -497,6 +518,9 @@ pub struct Preferences {
     /// Sidebar width, set by dragging its right edge.
     #[serde(default = "default_drawer_width")]
     pub drawer_width: f32,
+    /// Visibility of the native macOS backdrop, from solid (0) to strongest (100).
+    #[serde(default = "default_sidebar_glass")]
+    pub sidebar_glass: u8,
     pub theme: ThemeMode,
     #[serde(default)]
     pub wallpaper: WallpaperPreferences,
@@ -550,12 +574,14 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            latex_engines: BTreeMap::new(),
             font_family: "system-ui".to_string(),
             code_font_family: String::new(),
             font_size: 16.0,
             line_height: 1.6,
             max_column_width: 760.0,
             drawer_width: DEFAULT_DRAWER_WIDTH,
+            sidebar_glass: default_sidebar_glass(),
             theme: ThemeMode::Auto,
             wallpaper: WallpaperPreferences::default(),
             palette: "default".to_string(),
@@ -657,6 +683,7 @@ impl Preferences {
         let content = fs::read_to_string(path)?;
         let mut pref: Preferences = toml::from_str(&content)?;
         pref.wallpaper.sanitize();
+        pref.sidebar_glass = pref.sidebar_glass.min(100);
         pref.line_height = Self::sanitize_line_height(pref.line_height);
         pref.drawer_width = Self::sanitize_drawer_width(pref.drawer_width);
         pref.max_column_width = Self::sanitize_column_width(pref.max_column_width);

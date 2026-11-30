@@ -205,26 +205,6 @@ pub fn window_decorations() -> Option<WindowDecorations> {
     }
 }
 
-/// Auxiliary windows use the same transparent titlebar as the main window.
-pub fn auxiliary_titlebar_options(title: &str, traffic_light_y: f32) -> Option<TitlebarOptions> {
-    if cfg!(target_os = "macos") {
-        Some(TitlebarOptions {
-            title: Some(title.to_string().into()),
-            appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(traffic_light_y))),
-        })
-    } else if cfg!(target_os = "windows") {
-        Some(TitlebarOptions {
-            title: Some(title.to_string().into()),
-            appears_transparent: true,
-            traffic_light_position: None,
-        })
-    } else {
-        None
-    }
-}
-
-
 /// Sets the packaged icon explicitly, so a Dock launch also uses the application
 /// icon even if LaunchServices has an older cached entry.
 #[cfg(target_os = "macos")]

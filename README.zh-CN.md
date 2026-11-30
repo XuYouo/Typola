@@ -47,6 +47,18 @@
 
 ---
 
+### LaTeX 与实时 PDF 预览
+
+打开已有的 `.tex`，或从侧栏的「＋」选择「新建 LaTeX 文档」。标题栏的源码、双栏、预览图标分别用于编辑源码、对照 PDF 和单独阅读 PDF。在双栏中停笔约 350 毫秒后，ZMark 会将未保存的修改交给本机 `latexmk`。新 PDF 的可见页在后台绘制，画好后在原来的阅读位置和缩放比例下切换。编译出错时显示诊断，并保留上一版 PDF。点击下载图标可选择 PDF 的导出位置。
+
+内置 PDF.js 阅读器默认适合栏宽，可以连续上下滚动。拖选正文即可复制，点击放大镜可搜索全文，也可通过页码、缩略图和文档大纲跳转。「文件 → 打开」可以在独立窗口中阅读已有的 PDF。
+
+右上角的引擎菜单可为当前主文档选择「自动」、pdfLaTeX、XeLaTeX 或 LuaLaTeX。选择会保存在本机，同一工程的章节共用该设置。「自动」优先读取主文件的 `% !TeX program = xelatex` 等声明，再参考成功编译记录。没有记录时先用 LuaLaTeX，遇到可识别的引擎兼容错误会换用相应引擎。
+
+双击 PDF 正文可以打开对应的章节并将光标移到源码。macOS 也支持 ⌘ 单击，Windows 和 Linux 支持 Ctrl 单击。公式、宏展开等位置按 SyncTeX 映射到源行。要从源码返回 PDF，点击 PDF 工具栏的图钉，或按 `⌘⌥J`（Windows、Linux 为 `Ctrl+Alt+J`），对应页面会显示定位标记。
+
+LaTeX 工程侧栏显示章节、参考文献、文档类和样式等源文件。多文件项目可在章节顶部写 `% !TeX root = ../main.tex`。编译和双向定位需要包含 `latexmk`、所选引擎和 `synctex` 的 TeX 发行版。直接阅读已有 PDF 无需安装 TeX。内嵌阅读器在 macOS 使用 WebKit，在 Windows 使用 WebView2，在 Linux/X11 使用 WebKitGTK 4.1。原生 Wayland 会话可在浏览器中打开同一阅读器。Windows 和 Linux 可选装 Poppler 的 `pdfinfo`，用于校正裁剪过的页面上的 SyncTeX 坐标。
+
 ## 架构与技术栈
 
 ```mermaid
@@ -82,7 +94,7 @@ flowchart LR
 ZMark/
 ├── crates/
 │   ├── zmark_core/        # Markdown AST 与行锚点、HTML 导出、Mermaid、syntect、i18n、配置持久化
-│   ├── zmark_app/         # GPUI 桌面工作台、实时编辑、侧栏与大纲、灯箱与设置窗口
+│   ├── zmark_app/         # GPUI 桌面工作台、实时编辑、侧栏与大纲、灯箱与设置页
 │   └── release_tool/      # 发行打包与签名更新清单工具
 ├── vendor/
 │   └── rusty-mermaid-diagrams/  # 修复 Mermaid 非 ASCII / 中文字符切片越界问题的本地补丁
@@ -112,6 +124,8 @@ ZMark/
 
 ## 默认快捷键速查
 
+设置在主窗口内打开。点击设置左栏顶部的「返回主页面」，即可回到刚才的文档。拖动分隔线可以调整左栏宽度，设置页和文档页共用这个宽度。在 macOS 上，可在「设置 → 外观 → 侧栏玻璃强度」调节窗后颜色的透出程度。
+
 以下所有操作均可在应用内「**设置 → 快捷键**」中点击按钮重新录制（`Backspace` 清空、`Esc` 取消，支持冲突替换）：
 
 | 操作 | macOS | Windows / Linux |
@@ -125,7 +139,7 @@ ZMark/
 | 展开 / 收起侧栏 | `Cmd+Shift+B` | `Ctrl+Shift+B` |
 | 切换文件夹与文档大纲 | `Cmd+Shift+O` | `Ctrl+Shift+O` |
 | 撤销侧栏移除（5 秒内） | `Cmd+Option+Z` | `Ctrl+Alt+Z` |
-| 打开设置窗口 | `Cmd+,` | `Ctrl+,` |
+| 打开设置页 | `Cmd+,` | `Ctrl+,` |
 | 当前文档内查找 | `Cmd+F` | `Ctrl+F` |
 | 下一个 / 上一个匹配 | `Cmd+G` / `Cmd+Shift+G`（或 `F3` / `Shift+F3`） | `Ctrl+G` / `Ctrl+Shift+G`（或 `F3` / `Shift+F3`） |
 | 加粗（Markdown） | `Cmd+B` | `Ctrl+B` |
@@ -156,6 +170,7 @@ Linux 等平台的系统构建依赖见 [`.github/workflows/build-desktop.yml`](
   ```sh
   ./scripts/bundle_macos.sh --install
   ```
+  本机开发版可在「关于」中手动检查正式版更新。启动时会保留当前开发版本，即使已有下载好的正式版更新。
 - **发布前全量门禁校验（workspace 全量测试 + Phase H/I 专项 + 打包）**：
   ```sh
   ./scripts/full_gate.sh --bundle

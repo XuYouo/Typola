@@ -16,8 +16,10 @@ use crate::views::editor::render_editor_pane;
 use crate::views::lightbox::{render_lightbox, LightboxState};
 use crate::updater::{PreparedUpdate, UpdateConfig, UpdateStatus};
 use crate::views::preview::PreviewScrollState;
-use crate::views::settings::SettingsWindowView;
+use crate::views::settings::SettingsPage;
+use crate::views::sidebar_layout;
 
+mod latex;
 mod source;
 mod find;
 mod tabs;
@@ -140,6 +142,7 @@ fn folder_rows_in(nodes: &[crate::state::FileTreeNode]) -> usize {
 
 pub struct WorkspaceView {
     pub state: AppState,
+    latex: latex::LatexPreview,
     sidebar_selection: crate::views::sidebar_selection::SharedSelection,
     sidebar_busy: bool,
     find: find::FindState,
@@ -184,8 +187,7 @@ pub struct WorkspaceView {
     drawer_close_task: Option<Task<()>>,
     drawer_transition: gpui_base::motion::TransitionState<f32>,
     drawer_progress: f32,
-    pub settings_window: Option<WindowHandle<gpui_component::Root>>,
-    settings_window_opening: bool,
+    settings_page: Option<(Entity<SettingsPage>, FocusHandle)>,
     pub copied_code_hash: Option<(u64, std::time::Instant)>,
     pub last_scroll_origin: Option<(ScrollOrigin, std::time::Instant)>,
     pub lightbox: LightboxState,
@@ -362,6 +364,7 @@ impl WorkspaceView {
             split_scrollbar_content_height: Rc::new(Cell::new(None)),
             sync_scroll_target: None,
             sync_scroll_task: None,
+            latex: Default::default(),
             preview_doc,
             preview_list,
             preview_snapshots: std::collections::HashMap::new(),
@@ -390,8 +393,7 @@ impl WorkspaceView {
             drawer_close_task: None,
             drawer_transition: Default::default(),
             drawer_progress,
-            settings_window: None,
-            settings_window_opening: false,
+            settings_page: None,
             copied_code_hash: None,
             last_scroll_origin: None,
             lightbox: LightboxState::new(),
@@ -793,7 +795,7 @@ impl WorkspaceView {
                         this.start_warm_coordination_task(cx);
                     }
                     this.invalidate_preview_list();
-                    if this.state.view_mode == ViewMode::Split {
+                    if !this.latex.enabled && this.state.view_mode == ViewMode::Split {
                         this.align_preview_to_cursor();
                     }
                     cx.notify();
@@ -820,7 +822,7 @@ impl WorkspaceView {
             self.syntax_warm_pending = true;
             self.invalidate_preview_list();
             self.retarget_block_edit();
-            if self.state.view_mode == ViewMode::Split {
+            if !self.latex.enabled && self.state.view_mode == ViewMode::Split {
                 self.align_preview_to_cursor();
             }
         }
@@ -1572,7 +1574,7 @@ impl WorkspaceView {
     ) {
         self.cancel_pending_preview_seek();
         self.end_preview_scroll_drag();
-        if self.state.view_mode != ViewMode::Split
+        if self.latex.enabled || self.state.view_mode != ViewMode::Split
             || self.state.doc().is_parse_stale()
             || self.state.doc().parsed.anchors.is_empty()
         {
@@ -1671,7 +1673,7 @@ impl WorkspaceView {
     ) {
         self.cancel_pending_preview_seek();
         self.end_preview_scroll_drag();
-        if self.state.view_mode != ViewMode::Split
+        if self.latex.enabled || self.state.view_mode != ViewMode::Split
             || self.state.doc().is_parse_stale()
             || self.state.doc().parsed.anchors.is_empty()
         {
@@ -1712,7 +1714,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.view_mode != ViewMode::Split
+        if self.latex.enabled || self.state.view_mode != ViewMode::Split
             || self.state.doc().is_parse_stale()
             || self.state.doc().parsed.anchors.is_empty()
         {
@@ -2054,6 +2056,12 @@ impl WorkspaceView {
     /// A new document starts from a preview scrolled to the top, parsing only if needed.
     /// Reclaims GPU texture memory by dropping any active HiDPI lightbox image.
     pub fn on_document_swapped(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        if self.latex.enabled { self.preview_focused = false; }
+        self.reset_latex();
+        self.state.view_mode = ViewMode::Source;
+        if let Some((_, previous_focus)) = &mut self.settings_page {
+            *previous_focus = self.focus_handle.clone();
+        }
         // The open block belongs to the outgoing document.
         self.discard_block_edit();
         self.release_hidden_diagrams = true;
@@ -2062,9 +2070,6 @@ impl WorkspaceView {
             if let Some(render) = &image.render { cx.drop_image(render.clone(), window.as_deref_mut()); }
         }
         self.find.invalidate();
-        if self.state.doc().path.as_ref().is_some_and(|p| !zmark_core::file_ops::is_markdown(p)) {
-            self.state.view_mode = ViewMode::Source;
-        }
         self.is_renaming = false;
         self.rename_target = None;
         self.parse_task = None;
@@ -2152,10 +2157,9 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn set_view_mode(&mut self, _mode: ViewMode, cx: &mut Context<Self>) {
-        // Old action IDs remain readable in saved shortcut preferences. All
-        // documents now use one editor; Markdown chooses its rich projection.
-        let mode = ViewMode::Source;
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        let mode = if self.latex.enabled { mode } else { ViewMode::Source };
+        if self.latex.enabled { self.latex.mode = mode; }
         if mode == ViewMode::Source {
             self.exit_block_edit(cx);
         }
@@ -2166,9 +2170,6 @@ impl WorkspaceView {
         self.cancel_synced_scroll();
         self.editor_scrollbar_dragging.set(false);
         self.split_scrollbar_content_height.set(None);
-        if mode != ViewMode::Source && self.state.parse_is_stale() {
-            self.parse_now_and_refresh();
-        }
         self.preview_selection = None;
         self.is_preview_selecting = false;
         self.preview_focused = false;
@@ -2474,6 +2475,54 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    fn sidebar_resize_container(&self, cx: &Context<Self>) -> Div {
+        div().relative().size_full()
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if !this.is_resizing_drawer { return; }
+                if event.pressed_button == Some(MouseButton::Left) {
+                    let width = sidebar_layout::width(f32::from(event.position.x), this.workspace_width);
+                    this.state.set_drawer_width(width);
+                } else {
+                    this.end_drawer_resize();
+                }
+                cx.notify();
+            }))
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && this.is_resizing_drawer {
+                    this.end_drawer_resize();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.is_resizing_drawer {
+                    this.end_drawer_resize();
+                    cx.notify();
+                }
+            }))
+    }
+
+    fn drawer_resize_handle(&self, theme: &crate::theme::ThemeColors, cx: &Context<Self>) -> Stateful<Div> {
+        let hover = theme.text_muted.opacity(0.30);
+        div().id("drawer_resize_handle").debug_selector(|| "drawer_resize_handle".into())
+            .absolute().top_0().bottom_0().left(px(self.drawer_width() - 3.0)).w(px(6.))
+            .flex().justify_center().py(px(sidebar_layout::PANEL_RADIUS))
+            .cursor_col_resize().group("drawer_resize")
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count == 2 {
+                    this.is_resizing_drawer = false;
+                    this.state.set_drawer_width(zmark_core::config::DEFAULT_DRAWER_WIDTH);
+                    this.state.save_preferences();
+                } else {
+                    this.is_resizing_drawer = true;
+                }
+                cx.notify();
+            }))
+            .child(div().w(px(2.)).h_full().rounded_full()
+                .group_hover("drawer_resize", |el| el.bg(hover))
+                .when(self.is_resizing_drawer, |el| el.bg(hover)))
+    }
+
     /// Ends a sidebar edge drag and persists the final width once.
     fn end_drawer_resize(&mut self) {
         if std::mem::take(&mut self.is_resizing_drawer) {
@@ -2625,8 +2674,12 @@ impl WorkspaceView {
         }
     }
 
+    fn drawer_width(&self) -> f32 {
+        sidebar_layout::width(self.state.preferences.drawer_width, self.workspace_width)
+    }
+
     fn visible_drawer_width(&self) -> f32 {
-        (self.state.preferences.drawer_width * self.drawer_progress).round()
+        (self.drawer_width() * self.drawer_progress).round()
     }
 
     pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
@@ -2688,58 +2741,21 @@ impl WorkspaceView {
             || self.state.pending_remove_root.is_some()
     }
 
-    pub fn open_settings_window(&mut self, cx: &mut Context<Self>) {
-        if self.settings_window_opening || self.workspace_shortcut_blocked() { return; }
-        if let Some(existing) = &self.settings_window {
-            if existing
-                .update(cx, |_, window, _| {
-                    window.activate_window();
-                })
-                .is_ok()
-            {
-                return;
-            }
-        }
-        self.settings_window = None;
-        self.settings_window_opening = true;
-        let workspace = cx.entity().clone();
-        let ws = cx.entity().downgrade();
-        let preferences = self.state.preferences.clone();
-        let theme = self.state.theme.clone();
-        let strings = self.state.strings;
-        let current_tab = self.state.settings_tab;
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_page.is_some() || self.workspace_shortcut_blocked() { return; }
+        let workspace = cx.entity();
+        let page = cx.new(|cx| SettingsPage::new(&workspace, self, cx));
+        let previous_focus = window.focused(cx).unwrap_or_else(|| self.focus_handle.clone());
+        window.focus(&page.read(cx).focus_handle.clone(), cx);
+        self.settings_page = Some((page, previous_focus));
+        cx.notify();
+    }
 
-        cx.defer(move |cx| {
-            let bounds = Bounds::centered(None, size(px(680.), px(540.)), cx);
-            let handle = cx.open_window(
-                WindowOptions {
-                    titlebar: crate::platform::auxiliary_titlebar_options(
-                        &format!("ZMark - {}", strings.settings),
-                        14.0,
-                    ),
-                    window_decorations: crate::platform::window_decorations(),
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let view = cx.new(|cx| {
-                        SettingsWindowView::new(ws, current_tab, preferences, theme, strings, cx)
-                    });
-                    cx.new(|cx| gpui_component::Root::new(view, window, cx))
-                },
-            );
-            let _ = workspace.update(cx, |this, cx| {
-                this.settings_window_opening = false;
-                match handle {
-                    Ok(h) => {
-                        this.settings_window = Some(h);
-                        let _ = h.update(cx, |_, window, _| window.activate_window());
-                    }
-                    Err(error) => this.error_banner = Some(format!("打开设置失败：{error}")),
-                }
-                cx.notify();
-            });
-        });
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, previous_focus)) = self.settings_page.take() {
+            window.focus(&previous_focus, cx);
+            cx.notify();
+        }
     }
 
     pub fn trigger_auto_save(&mut self, cx: &mut Context<Self>) {
@@ -2834,8 +2850,12 @@ impl WorkspaceView {
             if let Some(target) = target {
                 let old = target.as_path().cloned();
                 let directory = old.as_ref().is_some_and(|p| self.state.folder_expanded(p).is_some());
-                let new = old.as_ref().and_then(|p| p.parent()).map(|parent| {
-                    parent.join(if directory { name.clone() } else { zmark_core::file_ops::markdown_name(&name) })
+                let new = old.as_ref().map(|path| {
+                    if !directory && zmark_core::file_ops::is_markdown(path) {
+                        path.with_file_name(zmark_core::file_ops::markdown_name(&name))
+                    } else {
+                        path.with_file_name(&name)
+                    }
                 });
                 let original = self.state.open_documents().iter().find(|d| d.key == target)
                     .map(|d| d.doc.display_name_with_fallback("Untitled.md"))
@@ -2928,6 +2948,7 @@ impl WorkspaceView {
     /// nothing for drafts; this always opens the native save panel, writes off
     /// the UI thread and shows a dismissible success notice.
     pub fn trigger_export_html(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.latex.enabled { self.export_latex(cx); return; }
         if self.state.active.is_none() {
             return;
         }
@@ -3091,6 +3112,41 @@ impl WorkspaceView {
         }
     }
 
+    pub fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_shortcut_blocked() {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, app| {
+            if let Ok(Ok(Some(mut paths))) = rx.await {
+                if let Some(path) = paths.pop() {
+                    let _ = this.update(app, |this, cx| {
+                        if let Err(err) = this.open_picked_file(path, cx) {
+                            this.error_banner = Some(err.to_string());
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn open_picked_file(&mut self, path: PathBuf, cx: &mut Context<Self>) -> std::io::Result<()> {
+        if crate::is_pdf(&path) {
+            return crate::open_pdf_file(path, self.state.strings.pdf_open_browser, cx);
+        }
+        self.restore_sidebar_path(&path, cx);
+        self.state.load_file(path)?;
+        self.on_document_swapped(None, cx);
+        Ok(())
+    }
+
     /// Open files or folders handed to ZMark from outside (drag and drop, Finder "Open With").
     pub fn open_external_paths(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
         let mut errors = Vec::new();
@@ -3100,6 +3156,10 @@ impl WorkspaceView {
             if path.is_dir() {
                 if let Err(msg) = self.open_or_add_workspace_dir(&path, cx) {
                     errors.push(format!("{}: {}", path.display(), msg));
+                }
+            } else if crate::is_pdf(&path) {
+                if let Err(err) = crate::open_pdf_file(path.clone(), self.state.strings.pdf_open_browser, cx) {
+                    errors.push(format!("{}: {err}", path.display()));
                 }
             } else {
                 match self.state.load_file(path.clone()) {
@@ -3112,6 +3172,7 @@ impl WorkspaceView {
             }
         }
         if opened_file { self.on_document_swapped(Some(window), cx); }
+        self.close_settings(window, cx);
         self.drawer_close_task = None;
         self.drawer_closing = false;
         self.state.drawer_open = true;
@@ -3362,7 +3423,9 @@ impl WorkspaceView {
     }
 
     fn init_update_service(&mut self, cx: &mut Context<Self>) {
-        if !self.update_config.enabled {
+        // Local builds can contain work newer than their release version number.
+        // Only an explicit update check should offer to switch them to stable.
+        if cfg!(feature = "local-install") || !self.update_config.enabled {
             return;
         }
         let staged_path = self
@@ -3468,16 +3531,15 @@ impl WorkspaceView {
     /// Starts the restart flow. Dirty documents go through the existing close
     /// prompt; the actual swap happens only after they are all resolved.
     /// Settings > About > "Restore guide".
-    pub fn restore_welcome_guide(&mut self, cx: &mut Context<Self>) {
+    pub fn restore_welcome_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.state.restore_welcome() {
             Ok(()) => {
-                self.on_document_swapped(None, cx);
-                if let Some(handle) = self.window_handle {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
-                }
+                self.on_document_swapped(Some(window), cx);
+                window.activate_window();
             }
             Err(error) => self.error_banner = Some(error.to_string()),
         }
+        self.close_settings(window, cx);
         cx.notify();
     }
 
@@ -3550,7 +3612,11 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         let allow = self.state.handle_window_should_close();
-        self.on_document_swapped(window, cx);
+        let mut window = window;
+        self.on_document_swapped(window.as_deref_mut(), cx);
+        if !allow {
+            if let Some(window) = window { self.close_settings(window, cx); }
+        }
         cx.notify();
         allow
     }
@@ -3607,7 +3673,7 @@ impl WorkspaceView {
         }
     }
 
-    fn sync_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_wallpaper(&mut self, radius: f32, window: &mut Window, cx: &mut Context<Self>) {
         if self.wallpaper.is_none() && self.wallpaper_enabled() {
             let wallpaper = cx.new(crate::wallpaper::WallpaperView::new);
             cx.observe(&wallpaper, |_, _, cx| cx.notify()).detach();
@@ -3616,6 +3682,7 @@ impl WorkspaceView {
         if let Some(wallpaper) = &self.wallpaper {
             let style = self.state.preferences.wallpaper.style(self.state.theme.is_dark).clone();
             wallpaper.update(cx, |view, cx| {
+                view.set_corner_radius(radius, cx);
                 view.configure(style, self.state.theme.surface, cx);
                 view.release_retired(window, cx);
             });
@@ -3650,7 +3717,7 @@ impl WorkspaceView {
             os,
         );
         let tip_export = crate::actions::label_with_shortcut(
-            strings.export_html,
+            if self.latex.enabled { strings.export_pdf } else { strings.export_html },
             prefs,
             zmark_core::config::ShortcutActionId::ExportHtml,
             os,
@@ -3671,7 +3738,7 @@ impl WorkspaceView {
         // Round the absolute text position once. Rounding the sidebar width
         // and this inset independently can move the text backwards by 1px.
         let header_start = closed_inset
-            + (self.state.preferences.drawer_width + open_inset - closed_inset) * self.drawer_progress;
+            + (self.drawer_width() + open_inset - closed_inset) * self.drawer_progress;
         let header_pl = px(header_start.round() - self.visible_drawer_width());
 
         // Right padding: on Windows/Linux, reserve 138px for system window controls (min/max/close).
@@ -3704,7 +3771,6 @@ impl WorkspaceView {
             .w_full()
             .pl(header_pl)
             .pr(header_pr)
-            .bg(self.canvas_background())
             .flex()
             .items_center()
             .justify_between()
@@ -3905,9 +3971,10 @@ impl WorkspaceView {
                                     ))
                                 },
                             )
+                            .when(self.latex.enabled, |el| el.child(self.latex_modes(cx)))
                             .when(self.find.open, |el| {
                                 let canvas_width = viewport_w - self.visible_drawer_width();
-                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - 160.).clamp(180., 296.);
+                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - if self.latex.enabled { 350. } else { 160. }).clamp(180., 296.);
                                 el.child(self.render_find(find_width, window, cx))
                             })
                             .child(div().debug_selector(|| "btn_find".into()).child(render_animated_icon_button(
@@ -3930,14 +3997,15 @@ impl WorkspaceView {
                                 }),
                             ))
                             .child(div().id("btn_settings")
+                                .debug_selector(|| "btn_settings".into())
                                 .tooltip(move |_, cx| { let text = tip_settings.clone(); cx.new(|_| TooltipView { text }).into() })
                                 .size(px(28.)).rounded(px(6.)).cursor_pointer()
                                 .flex().items_center().justify_center()
                                 .hover(|s| s.bg(theme.hover_bg()))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.open_settings_window(cx);
+                                    this.open_settings(window, cx);
                                 }))
                                 .child(render_settings_icon(theme.text_muted))),
                     ).into_any_element() }
@@ -4134,8 +4202,22 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hide_live_caret();
+        self.workspace_width = f32::from(window.viewport_size().width);
+        cx.set_reduce_motion(self.state.preferences.reduce_motion);
+        let locale = self.state.preferences.locale.resolve();
+        if let Some((_, tag, _)) = zmark_core::i18n::SupportedLocale::all().iter().find(|(candidate, _, _)| *candidate == locale) {
+            let tag = if *tag == "pt" { "pt-BR" } else { *tag };
+            if &*gpui_component::locale() != tag { gpui_component::set_locale(tag); }
+        }
+        if let Some((page, _)) = &self.settings_page {
+            self.show_pdf_reader(false, cx);
+            return self.sidebar_resize_container(cx)
+                .child(page.clone())
+                .child(self.drawer_resize_handle(&self.state.theme, cx))
+                .into_any_element();
+        }
+        self.sync_latex(window, cx);
         self.refresh_find();
-        self.state.view_mode = ViewMode::Source;
         if self.lightbox.is_open || self.lightbox_sharp.is_some() {
             self.lightbox.update_viewport(window.viewport_size());
             self.schedule_lightbox_sharp(window, cx);
@@ -4183,7 +4265,6 @@ impl Render for WorkspaceView {
         self.state.update_appearance(is_sys_dark);
         self.state.theme.refresh_native_selection(window.is_window_active());
         crate::theme::sync_component_theme(&self.state.theme, cx);
-        cx.set_reduce_motion(self.state.preferences.reduce_motion);
         // Sample once per frame, before laying out either pane. Caller-owned
         // transition state preserves the current position on rapid reversals.
         self.drawer_progress = self.drawer_transition.sample(
@@ -4193,11 +4274,6 @@ impl Render for WorkspaceView {
             window,
             cx,
         ).value;
-        let locale = self.state.preferences.locale.resolve();
-        if let Some((_, tag, _)) = zmark_core::i18n::SupportedLocale::all().iter().find(|(candidate, _, _)| *candidate == locale) {
-            let tag = if *tag == "pt" { "pt-BR" } else { *tag };
-            if &*gpui_component::locale() != tag { gpui_component::set_locale(tag); }
-        }
         self.ensure_inputs(window, cx);
         // A newly mounted Input may not yet have a focus path when it takes focus.
         if !self.source_accepts_input(window, cx) {
@@ -4213,7 +4289,6 @@ impl Render for WorkspaceView {
             }));
         }
         self.source_rows.lock().unwrap().clear();
-        self.workspace_width = f32::from(window.viewport_size().width);
         self.window_handle = Some(window.window_handle());
 
         // Size-table virtual list: rebuild estimates when AST/layout inputs change,
@@ -4227,7 +4302,7 @@ impl Render for WorkspaceView {
         if self.editor_scrollbar_dirty.replace(false) {
             self.cancel_pending_preview_seek();
             self.preview_list.cancel_scrollbar_drag();
-            if self.state.view_mode == ViewMode::Split
+            if !self.latex.enabled && self.state.view_mode == ViewMode::Split
                 && !self.state.doc().is_parse_stale()
                 && !parsed.anchors.is_empty()
             {
@@ -4254,7 +4329,7 @@ impl Render for WorkspaceView {
         }
         self.preview_viewport_size = Some(viewport_size);
         let drag_ratio = self.preview_list.active_drag_ratio();
-        let (visible_range, measured_changed, layout_changed, range_changed) = if self.state.view_mode != ViewMode::Source {
+        let (visible_range, measured_changed, layout_changed, range_changed) = if !self.latex.enabled && self.state.view_mode != ViewMode::Source {
             let measured_changed = self.preview_list.apply_measured(drag_ratio);
             let layout_changed = self.preview_list.ensure_layout(&parsed, max_width, font_size, line_height, rem);
             let (range, range_changed) = self.preview_list.visible_range(32.0);
@@ -4265,7 +4340,7 @@ impl Render for WorkspaceView {
         let any_scrollbar_dragging =
             self.editor_scrollbar_dragging.get() || self.preview_list.is_scrollbar_dragging();
         if !any_scrollbar_dragging {
-            let shared_height = if self.state.view_mode == ViewMode::Split {
+            let shared_height = if !self.latex.enabled && self.state.view_mode == ViewMode::Split {
                 let (_, editor_max, _) = self.editor_scroll_metrics();
                 let editor_vp =
                     f32::from(self.editor_scroll_handle.0.borrow().base_handle.bounds().size.height);
@@ -4414,7 +4489,9 @@ impl Render for WorkspaceView {
             }
         }
 
-        self.sync_wallpaper(window, cx);
+        let panel_radius = sidebar_layout::PANEL_RADIUS * self.drawer_progress;
+        let native_glass = cfg!(target_os = "macos") && self.state.preferences.sidebar_glass > 0;
+        self.sync_wallpaper(if native_glass { panel_radius } else { 0.0 }, window, cx);
         let block_editor = self.block_editor_slot(window, cx);
         let block_motions = self.sample_block_motions(window);
         let live_editor = if self.state.doc().outline.is_some() {
@@ -4577,10 +4654,8 @@ impl Render for WorkspaceView {
                             let _ = this.update(app, |this, cx| {
                                 let path = path.canonicalize().unwrap_or(path);
                                 if path.is_file() {
-                                    this.restore_sidebar_path(&path, cx);
-                                    match this.state.load_file(path) {
-                                        Ok(()) => this.on_document_swapped(None, cx),
-                                        Err(e) => this.error_banner = Some(e.to_string()),
+                                    if let Err(err) = this.open_picked_file(path, cx) {
+                                        this.error_banner = Some(err.to_string());
                                     }
                                     cx.notify();
                                     return;
@@ -4665,10 +4740,10 @@ impl Render for WorkspaceView {
         );
 
         let show_drawer = self.state.drawer_open || self.drawer_progress > 0.0;
-        let drawer_w = self.state.preferences.drawer_width;
+        let drawer_w = self.drawer_width();
         let is_drawer_closing = self.drawer_closing;
 
-        let root = div()
+        let root = self.sidebar_resize_container(cx)
             .key_context("Workspace")
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, cx| {
                 if this.sidebar_busy { return; }
@@ -4684,23 +4759,13 @@ impl Render for WorkspaceView {
             .track_focus(&self.focus_handle)
             .can_drop(|item, _window, _cx| {
                 item.downcast_ref::<ExternalPaths>().is_some_and(|paths| paths.paths().iter().any(|p|
-                    p.is_dir() || zmark_core::file_ops::is_supported_text(p)))
+                    p.is_dir() || crate::is_pdf(p) || zmark_core::file_ops::is_supported_text(p)))
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.open_external_paths(paths.paths(), window, cx);
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.source_mouse_move(event, window, cx);
-                if this.is_resizing_drawer {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        // Keep at least 240px of canvas so the sidebar never swallows the window.
-                        let canvas_floor = (this.workspace_width - 240.0).max(zmark_core::config::MIN_DRAWER_WIDTH);
-                        this.state.set_drawer_width(f32::from(event.position.x).min(canvas_floor));
-                    } else {
-                        this.end_drawer_resize();
-                    }
-                    cx.notify();
-                }
                 if this.is_resizing_column {
                     if event.pressed_button == Some(MouseButton::Left) {
                         if let Some(bounds) = this.preview_content_bounds {
@@ -4750,7 +4815,6 @@ impl Render for WorkspaceView {
                 this.pending_block_click = None;
                 this.release_source_drag(MouseButton::Left);
                 this.is_resizing_split = false;
-                this.end_drawer_resize();
                 this.end_column_resize();
                 this.end_preview_selection();
                 cx.notify();
@@ -4762,7 +4826,6 @@ impl Render for WorkspaceView {
                 if this.is_resizing_split {
                     this.is_resizing_split = false;
                 }
-                this.end_drawer_resize();
                 this.end_column_resize();
                 if this.is_preview_selecting {
                     this.end_preview_selection();
@@ -4794,37 +4857,10 @@ impl Render for WorkspaceView {
                     this.toggle_sidebar_tab(cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleSettings, _window, cx| {
-                if !this.workspace_shortcut_blocked() {
-                    this.open_settings_window(cx);
-                }
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                this.open_settings(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &OpenFileDialog, _window, cx| {
-                if this.workspace_shortcut_blocked() {
-                    return;
-                }
-                let rx = cx.prompt_for_paths(PathPromptOptions {
-                    files: true,
-                    directories: false,
-                    multiple: false,
-                    prompt: None,
-                });
-                cx.spawn(async move |this, app| {
-                    if let Ok(Ok(Some(mut paths))) = rx.await {
-                        if let Some(path) = paths.pop() {
-                            let _ = this.update(app, |this, cx| {
-                                this.restore_sidebar_path(&path, cx);
-                                match this.state.load_file(path) {
-                                    Ok(()) => this.on_document_swapped(None, cx),
-                                    Err(error) => this.error_banner = Some(format!("打开失败：{error}")),
-                                }
-                                cx.notify();
-                            });
-                        }
-                    }
-                })
-                .detach();
-            }))
+            .on_action(cx.listener(|this, _: &OpenFileDialog, _, cx| this.open_file_dialog(cx)))
             .on_action(cx.listener(|this, _: &NewDraft, window, cx| {
                 if !this.workspace_shortcut_blocked() {
                     this.trigger_draft(Some(window), cx);
@@ -4865,7 +4901,9 @@ impl Render for WorkspaceView {
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::actions::FindInFile, window, cx| {
-                if !this.workspace_shortcut_blocked() {
+                if let Some(reader) = this.focused_pdf_reader() {
+                    reader.find(cx);
+                } else if !this.workspace_shortcut_blocked() {
                     this.open_find(window, cx);
                 }
             }))
@@ -4889,7 +4927,13 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &crate::actions::SourceUndo, window, cx| this.source_command(SourceCommand::Undo, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::SourceRedo, window, cx| this.source_command(SourceCommand::Redo, window, cx)))
-            .on_action(cx.listener(|this, _: &crate::actions::SourceCopy, window, cx| this.source_command(SourceCommand::Copy, window, cx)))
+            .on_action(cx.listener(|this, _: &crate::actions::SourceCopy, window, cx| {
+                if let Some(reader) = this.focused_pdf_reader() {
+                    reader.copy_selection(cx);
+                } else {
+                    this.source_command(SourceCommand::Copy, window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &crate::actions::SourceCut, window, cx| this.source_command(SourceCommand::Cut, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::SourcePaste, window, cx| this.source_command(SourceCommand::Paste, window, cx)))
             .on_action(cx.listener(|this, _: &crate::actions::SourceSelectAll, window, cx| this.source_command(SourceCommand::SelectAll, window, cx)))
@@ -4964,12 +5008,26 @@ impl Render for WorkspaceView {
                     return;
                 }
 
+                let mods = event.keystroke.modifiers;
+                if let Some(reader) = this.focused_pdf_reader() {
+                    if mods.secondary(cx) && key.eq_ignore_ascii_case("c") {
+                        reader.copy_selection(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if this.latex.enabled && mods.secondary(cx) && mods.alt && !mods.shift
+                    && key.eq_ignore_ascii_case("j") && this.focus_handle.is_focused(window)
+                    && this.state.pending_close.is_none() && this.state.pending_remove_root.is_none()
+                {
+                    this.forward_search(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.source_key_down(event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
-                let key = event.keystroke.key.as_str();
-                let mods = event.keystroke.modifiers;
                 if (this.preview_focused || this.state.view_mode == ViewMode::Preview)
                     && !mods.platform
                     && !mods.control
@@ -5008,9 +5066,8 @@ impl Render for WorkspaceView {
             .size_full()
             .flex()
             .flex_row()
-            .bg(theme.bg)
-            .relative()
-            .when(wallpaper_enabled, |el| {
+            .bg(sidebar_layout::backdrop(theme, self.state.preferences.sidebar_glass))
+            .when(wallpaper_enabled && !native_glass, |el| {
                 el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
             })
             .text_color(theme.text_primary)
@@ -5018,19 +5075,13 @@ impl Render for WorkspaceView {
             .when(show_drawer, |body| {
                 let on_select_heading_drawer = on_select_heading.clone();
                 body.child(
-                    div()
+                    sidebar_layout::sidebar(self.visible_drawer_width(), theme)
                         .id("animated_drawer")
-                        .w(px(self.visible_drawer_width()))
-                        .flex_shrink_0()
-                        .h_full()
-                        .overflow_hidden()
                         .child(
                             div()
                                 .w(px(drawer_w))
                                 .h_full()
-                                .border_r_1()
-                                .border_color(theme.border)
-                                .bg(if wallpaper_enabled { gpui::transparent_black() } else { theme.bg })
+                                .when(wallpaper_enabled && !native_glass, |el| el.bg(theme.bg.opacity(0.18)))
                                 .overflow_hidden()
                                 .child({
                                     let view_search = cx.entity().clone();
@@ -5117,9 +5168,9 @@ impl Render for WorkspaceView {
                                     });
                                     let os = cx.platform_info().os;
                                     let search_params = crate::views::drawer::DrawerSearchParams {
-                                        wallpaper: wallpaper_enabled,
                                         search_query: self.state.search_query.clone(),
-                                        has_search_matches: self.state.has_search_matches(),
+                                        has_search_matches: self.state.has_visible_search_matches(self.latex.enabled),
+                                        latex_only: self.latex.enabled,
                                         search_in_progress: self.state.search_in_progress,
                                         search_truncated: self.state.search_truncated,
                                         on_clear_search: Some(on_clear_search),
@@ -5132,6 +5183,10 @@ impl Render for WorkspaceView {
                                         pinned_paths: self.state.preferences.sidebar_pinned_paths.clone(),
                                         on_toggle_pin: Some(on_toggle_pin),
                                         on_new_file: Some(on_new_file),
+                                        on_new_latex: Some(Arc::new({
+                                            let view = cx.entity().downgrade();
+                                            move |dir, _, cx| { let _ = view.update(cx, |this, cx| this.new_latex(dir, cx)); }
+                                        })),
                                         on_new_outline: Some(on_new_outline),
                                         on_new_folder: Some(on_new_folder),
                                         reduce_motion,
@@ -5188,16 +5243,14 @@ impl Render for WorkspaceView {
             })
             // 2. Center Content Canvas (Seamless edge-to-edge surface with integrated 38px header)
             .child(
-                div()
-                    .id("workspace_canvas")
-                    .flex_1()
-                    .min_w(px(0.))
-                    .min_h(px(0.))
-                    .h_full()
-                    .bg(self.canvas_background())
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
+                sidebar_layout::content_panel("workspace_canvas", theme, panel_radius)
+                    .flex().flex_col().overflow_hidden()
+                    // GPUI clips children to a rectangle. Keep the scroll view clear of the lower arcs.
+                    .pb(px(panel_radius))
+                    .when(wallpaper_enabled && !native_glass, |el| el.bg(gpui::transparent_black()))
+                    .when(wallpaper_enabled && native_glass, |el| {
+                        el.child(div().absolute().inset_0().child(self.wallpaper.clone().unwrap()))
+                    })
                     .child(self.render_canvas_header(
                         window,
                         theme,
@@ -5667,6 +5720,7 @@ impl Render for WorkspaceView {
                                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                                                                 window.focus(&this.focus_handle, cx);
                                                                 this.search_focused = false;
+                                                                this.preview_focused = false;
                                                                 cx.notify();
                                                             }))
                                                             .child(
@@ -5708,6 +5762,7 @@ impl Render for WorkspaceView {
                                                     )
                                                     .into_any_element()
                                             }
+                                            ViewMode::Preview if self.latex.enabled => self.latex_pane(cx),
                                             ViewMode::Preview => {
                                                 let view_bounds = cx.entity().clone();
                                                 div().size_full().flex()
@@ -5781,6 +5836,7 @@ impl Render for WorkspaceView {
                                                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                                                                     window.focus(&this.focus_handle, cx);
                                                                     this.search_focused = false;
+                                                                    this.preview_focused = false;
                                                                     cx.notify();
                                                                 }))
                                                                 .child(
@@ -5859,7 +5915,7 @@ impl Render for WorkspaceView {
                                                         .flex()
                                                         .flex_col()
                                                         .overflow_hidden()
-                                                        .child({
+                                                        .child(if self.latex.enabled { self.latex_pane(cx) } else {
                                                             let view_bounds = cx.entity().clone();
                                                             div().size_full().flex().child(div()
                                                                 .flex_1().h_full().relative()
@@ -5897,7 +5953,7 @@ impl Render for WorkspaceView {
                                                                     block_motions.clone(),
                                                                 ))
                                                                 .child(self.render_column_resize_handles(cx))
-                                                                .child(self.render_preview_scrollbar()))
+                                                                .child(self.render_preview_scrollbar())).into_any_element()
                                                         }),
                                                 )
                                                 .into_any_element(),
@@ -5907,40 +5963,7 @@ impl Render for WorkspaceView {
                     )
                     // Sidebar resize handle: a 6px hit zone straddling the drawer's right border.
                     .when(self.state.drawer_open && !is_drawer_closing && self.drawer_progress == 1.0, |root| {
-                        root.child(
-                            div()
-                                .id("drawer_resize_handle")
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(drawer_w - 3.0))
-                                .w(px(6.))
-                                .flex()
-                                .justify_center()
-                                .cursor_col_resize()
-                                .group("drawer_resize")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, event: &MouseDownEvent, _window, cx| {
-                                        cx.stop_propagation();
-                                        if event.click_count == 2 {
-                                            this.is_resizing_drawer = false;
-                                            this.state.set_drawer_width(zmark_core::config::DEFAULT_DRAWER_WIDTH);
-                                            this.state.save_preferences();
-                                        } else {
-                                            this.is_resizing_drawer = true;
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(2.))
-                                        .h_full()
-                                        .when(self.is_resizing_drawer, |el| el.bg(theme.accent))
-                                        .group_hover("drawer_resize", |s| s.bg(theme.accent)),
-                                ),
-                        )
+                        root.child(self.drawer_resize_handle(theme, cx))
                     })
                     // A single toggle survives both states, keeping its position,
                     // hit target and hover state throughout the transition.
@@ -5996,7 +6019,7 @@ impl Render for WorkspaceView {
             // the next interaction.
             window.request_animation_frame();
         }
-        root
+        root.into_any_element()
     }
 }
 
