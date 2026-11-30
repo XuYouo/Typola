@@ -21,6 +21,7 @@ tempfile = "3.17"
 rusty-mermaid = { version = "0.2.0", features = ["svg"] }
 two-face = { version = "0.5.2", default-features = false }
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes"] }
+linkify = "0.12"
 
 # Native Syntect backend avoids the larger fancy-regex cache on macOS.
 # Keep the existing pure-Rust backend on Windows/Linux for unchanged builds.

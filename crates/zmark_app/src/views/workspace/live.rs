@@ -1,5 +1,7 @@
 //! Native live Markdown: cached source projections, lazily shaped visible lines,
 //! and one input handler/undo stack shared with the existing editor engine.
+mod math;
+mod typography;
 use super::{SourceRow, WorkspaceView};
 use crate::{
     editor_engine::VisualLine, local_images::ImageState, state::DocKey, theme::ThemeColors,
@@ -12,14 +14,15 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use zmark_core::live::{Glyph, LineKind, LiveLine};
+use typography::RichRow;
+use zmark_core::live::{LineKind, LiveLine};
 
 const PAGE_TOP: f32 = 28.0;
 const PAGE_BOTTOM: f32 = 160.0;
 
 #[derive(Clone)]
 struct Row {
-    shaped: ShapedLine,
+    shaped: Arc<RichRow>,
     source: Range<usize>,
     positions: Arc<Vec<f32>>,
     x: f32,
@@ -31,7 +34,21 @@ struct Row {
 
 #[derive(Clone)]
 struct Layout {
+    formulas: math::FormulaUses,
+    preview: Option<EquationPreview>,
+    revealed_math: Option<usize>,
+    delimiters: Vec<(usize, char)>,
+    editing_rule: bool,
     rows: Vec<Row>,
+    height: f32,
+}
+
+#[derive(Clone)]
+struct EquationPreview {
+    shaped: Arc<RichRow>,
+    x: f32,
+    y: f32,
+    width: f32,
     height: f32,
 }
 
@@ -135,6 +152,8 @@ pub(super) struct LiveEditor {
     chunks: Vec<Chunk>,
     lines: Vec<Arc<LiveLine>>,
     layouts: HashMap<usize, Arc<Layout>>,
+    formulas: math::FormulaCache,
+    formula_task: Option<Task<()>>,
     tops: Vec<f32>,
     offsets: Vec<usize>,
     heights: Vec<f32>,
@@ -142,6 +161,7 @@ pub(super) struct LiveEditor {
     layout_key: String,
     caret: Arc<Mutex<Caret>>,
     presentation: Arc<Mutex<CaretPresentation>>,
+    edit_cursor: Option<(usize, usize)>,
     last_cursor: Option<(usize, usize, usize)>,
     scroll_positions: HashMap<DocKey, Point<Pixels>>,
     pub reveal: bool,
@@ -204,16 +224,27 @@ impl LiveEditor {
                 let chunk_index = self.chunks.partition_point(|c| c.range.end <= line);
                 if let Some(chunk) = self.chunks.get(chunk_index) {
                     let relative = line - chunk.range.start;
-                    // A blank line or fence can merge/split following chunks. Such
-                    // structural edits use the general path with full context.
-                    let boundary =
-                        |s: &str| s.trim().is_empty() || s.trim_start().starts_with(['`', '~']);
-                    if relative < chunk.raw.len()
-                        && !boundary(&chunk.raw[relative])
-                        && !boundary(&source[line])
+                    // Reparse plain typing locally. Changes to a block opener or
+                    // document-wide label must also invalidate neighboring blocks.
+                    let plain = |s: &str| {
+                        s.starts_with(char::is_alphabetic)
+                            && !s.contains(['[', ']', '<', '>', '$', '|', ':'])
+                    };
+                    let isolated = (chunk.range.start == 0
+                        || source[chunk.range.start - 1].trim().is_empty())
+                        && (chunk.range.end == source.len()
+                            || source[chunk.range.end].trim().is_empty());
+                    if isolated
+                        && relative < chunk.raw.len()
+                        && plain(&chunk.raw[relative])
+                        && plain(&source[line])
                     {
                         let range = chunk.range.clone();
-                        let projected = project_chunk(&source[range.clone()], Some(&chunk.lines));
+                        let projected = project_chunk(
+                            &source[range.clone()],
+                            range.start == 0,
+                            Some(&chunk.lines),
+                        );
                         for (index, projected) in range.clone().zip(projected.iter()) {
                             if !Arc::ptr_eq(&self.lines[index], projected) {
                                 self.layouts.remove(&line_id(&self.lines[index]));
@@ -246,16 +277,17 @@ impl LiveEditor {
             self.lines.clear();
             for range in zmark_core::live::chunk_ranges(&source) {
                 let hash = hash_lines(&source[range.clone()]);
-                let cached = by_hash.get(&hash).and_then(|indices| {
-                    indices
-                        .iter()
-                        .map(|i| &old[*i])
-                        .find(|c| c.raw.as_ref() == &source[range.clone()])
+                let cached = by_hash.get_mut(&hash).and_then(|indices| {
+                    let position = indices.iter().rposition(|i| {
+                        (old[*i].range.start == 0) == (range.start == 0)
+                            && old[*i].raw.as_ref() == &source[range.clone()]
+                    })?;
+                    Some(&old[indices.swap_remove(position)])
                 });
                 let (projected, raw) = match cached {
                     Some(chunk) => (chunk.lines.clone(), chunk.raw.clone()),
                     None => (
-                        project_chunk(&source[range.clone()], None),
+                        project_chunk(&source[range.clone()], range.start == 0, None),
                         Arc::from(&source[range.clone()]),
                     ),
                 };
@@ -331,12 +363,50 @@ impl LiveEditor {
     ) -> Arc<Layout> {
         let line = &self.lines[index];
         let id = line_id(line);
-        if let Some(layout) = self.layouts.get(&id) {
+        let revealed = line.math.iter().position(|span| {
+            let start = (index - span.lines_before, span.first_col);
+            let end = (index + span.lines_after, span.last_col);
+            self.edit_cursor
+                .is_some_and(|cursor| start < cursor && cursor < end)
+        });
+        let delimiters = line.revealed_delimiters(index, self.edit_cursor);
+        let editing_rule = line.kind == LineKind::Rule
+            && self
+                .edit_cursor
+                .is_some_and(|(row, col)| row == index && (1..line.len).contains(&col));
+        if let Some(layout) = self.layouts.get(&id).filter(|l| {
+            l.formulas.pending.iter().all(|r| r.result.get().is_none())
+                && l.revealed_math == revealed
+                && l.editing_rule == editing_rule
+                && l.delimiters == delimiters
+        }) {
             self.tops_dirty |= self.heights[index] != layout.height;
             self.heights[index] = layout.height;
             return layout.clone();
         }
-        let layout = Arc::new(layout_line(line, width, font, lh, theme, window));
+        let mut active = line.with_delimiters(&delimiters);
+        if let Some(span) = revealed.map(|i| &line.math[i]) {
+            for g in &mut active.to_mut().glyphs {
+                if span.source.contains(&g.source.start) {
+                    g.style.code = true;
+                    if g.text == "$" {
+                        g.style.syntax = Some(zmark_core::syntax::SyntaxRole::Comment);
+                    }
+                }
+            }
+        }
+        let layout = Arc::new(layout_line(
+            &active,
+            width,
+            font,
+            lh,
+            theme,
+            revealed,
+            delimiters,
+            editing_rule,
+            &mut self.formulas,
+            window,
+        ));
         self.tops_dirty |= self.heights[index] != layout.height;
         self.heights[index] = layout.height;
         self.layouts.insert(id, layout.clone());
@@ -356,16 +426,45 @@ fn estimated_height(line: &LiveLine, width: f32, font: f32, lh: f32) -> f32 {
             * 240.
 }
 
-fn project_chunk(source: &[String], old: Option<&[Arc<LiveLine>]>) -> Vec<Arc<LiveLine>> {
-    let mut projected = zmark_core::live::project(&source.join("\n"));
-    if projected.first().is_some_and(|l| l.kind == LineKind::Fence) {
-        for (line, tokens) in projected
+fn project_chunk(
+    source: &[String],
+    document_start: bool,
+    old: Option<&[Arc<LiveLine>]>,
+) -> Vec<Arc<LiveLine>> {
+    let mut projected = zmark_core::live::project_fragment(&source.join("\n"), document_start);
+    let mut start = 0;
+    while start < projected.len() {
+        let count = projected[start].fence_lines;
+        if count == 0 {
+            start += 1;
+            continue;
+        }
+        let range = start..start + count;
+        start += count;
+
+        // Color the visible code (quote/list prefixes have already been removed).
+        // A synthetic closing fence also keeps a shorter literal fence inside
+        // an unfinished block from being mistaken for its terminator.
+        let mut code: Vec<String> = projected[range.clone()]
+            .iter()
+            .map(|l| l.glyphs.iter().map(|g| g.text.as_str()).collect())
+            .collect();
+        code[0].insert_str(0, "```");
+        if count > 1 && projected[range.end - 1].kind == LineKind::Fence {
+            code[count - 1] = "```".to_owned();
+        } else {
+            code.push("```".to_owned());
+        }
+        for (line, tokens) in projected[range]
             .iter_mut()
-            .zip(super::block_edit::code_block_tokens(source))
+            .zip(super::block_edit::code_block_tokens(&code))
         {
+            if line.kind != LineKind::Code {
+                continue;
+            }
             let mut col = 0;
-            let line = Arc::make_mut(line);
-            let mut glyphs = line.glyphs.iter_mut().peekable();
+            let mut glyph_col = 0;
+            let mut glyphs = Arc::make_mut(line).glyphs.iter_mut();
             for token in tokens {
                 use crate::views::editor::MarkdownTokenKind as K;
                 use zmark_core::syntax::SyntaxRole as R;
@@ -379,10 +478,12 @@ fn project_chunk(source: &[String], old: Option<&[Arc<LiveLine>]>) -> Vec<Arc<Li
                     _ => R::Plain,
                 };
                 let end = col + token.text.chars().count();
-                while glyphs.peek().is_some_and(|g| g.source.start < end) {
-                    if let Some(glyph) = glyphs.next() {
-                        glyph.style.syntax = Some(role);
-                    }
+                while glyph_col < end {
+                    let Some(glyph) = glyphs.next() else {
+                        break;
+                    };
+                    glyph_col += glyph.text.chars().count();
+                    glyph.style.syntax = Some(role);
                 }
                 col = end;
             }
@@ -403,7 +504,9 @@ fn heading_scale(kind: LineKind) -> f32 {
         LineKind::Heading(1) => 1.875,
         LineKind::Heading(2) => 1.5,
         LineKind::Heading(3) => 1.25,
-        LineKind::Heading(_) => 1.1,
+        LineKind::Heading(4) => 1.12,
+        LineKind::Heading(5) => 1.04,
+        LineKind::Heading(_) => 1.0,
         LineKind::Fence => 0.78,
         _ => 1.0,
     }
@@ -416,87 +519,6 @@ fn line_padding(kind: LineKind) -> f32 {
         LineKind::Fence => 8.,
         _ => 4.,
     }
-}
-
-fn shape(
-    glyphs: &[Glyph],
-    kind: LineKind,
-    font_size: f32,
-    theme: &ThemeColors,
-    window: &Window,
-) -> (ShapedLine, Vec<usize>) {
-    let mut text = String::new();
-    let mut runs: Vec<TextRun> = Vec::new();
-    let mut bytes = Vec::with_capacity(glyphs.len() + 1);
-    for glyph in glyphs {
-        bytes.push(text.len());
-        if glyph.text == "\n" {
-            continue;
-        }
-        text.push_str(&glyph.text);
-        let s = &glyph.style;
-        let code = s.code || matches!(kind, LineKind::Code | LineKind::Fence);
-        let mut font = font(if code {
-            crate::platform::mono_font()
-        } else {
-            crate::platform::ui_font()
-        });
-        if s.bold
-            || matches!(
-                kind,
-                LineKind::Heading(_) | LineKind::Table { header: true }
-            )
-        {
-            font.weight = FontWeight::SEMIBOLD;
-        }
-        if s.italic {
-            font.style = FontStyle::Italic;
-        }
-        let color = if matches!(kind, LineKind::Fence) {
-            theme.text_muted
-        } else if let Some(role) = s.syntax {
-            theme.syntax_color_for_role(role)
-        } else if s.link.is_some() {
-            theme.syntax_link
-        } else if s.code && kind != LineKind::Code {
-            theme.syntax_inline_code
-        } else {
-            theme.text_primary
-        };
-        let run = TextRun {
-            len: glyph.text.len(),
-            font,
-            color,
-            background_color: (s.code && kind == LineKind::Text).then_some(theme.code_bg),
-            underline: s.link.as_ref().map(|_| UnderlineStyle {
-                thickness: px(1.),
-                color: Some(theme.syntax_link.opacity(0.45)),
-                wavy: false,
-            }),
-            strikethrough: s.strike.then_some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(theme.text_muted),
-            }),
-        };
-        if let Some(last) = runs.last_mut().filter(|last| {
-            last.font == run.font
-                && last.color == run.color
-                && last.background_color == run.background_color
-                && last.underline == run.underline
-                && last.strikethrough == run.strikethrough
-        }) {
-            last.len += run.len;
-        } else {
-            runs.push(run);
-        }
-    }
-    bytes.push(text.len());
-    (
-        window
-            .text_system()
-            .shape_line(text.into(), px(font_size), &runs, None),
-        bytes,
-    )
 }
 
 fn ink_center_y(shaped: &ShapedLine, row_height: f32, window: &Window) -> f32 {
@@ -546,6 +568,10 @@ fn layout_line(
     font: f32,
     lh: f32,
     theme: &ThemeColors,
+    revealed_math: Option<usize>,
+    delimiters: Vec<(usize, char)>,
+    editing_rule: bool,
+    formulas: &mut math::FormulaCache,
     window: &Window,
 ) -> Layout {
     let font_size = font * heading_scale(line.kind);
@@ -555,7 +581,7 @@ fn layout_line(
         } else {
             lh
         };
-    let inset = (line.indent as f32 * 16.).min(width * 0.4)
+    let inset = ((line.indent + line.quote_depth.saturating_sub(1)) as f32 * 16.).min(width * 0.4)
         + if line.bullet.is_some() || line.task.is_some() || line.quote {
             26.
         } else if line.kind == LineKind::Code {
@@ -568,102 +594,124 @@ fn layout_line(
     } else {
         line_padding(line.kind) * 0.5
     };
-    let cells = if matches!(line.kind, LineKind::Table { .. }) && !line.cells.is_empty() {
-        line.cells.clone()
+    let table = matches!(line.kind, LineKind::Table { .. }) && !line.cells.is_empty();
+    let default_cell = [0..line.len];
+    let cells = if table {
+        line.cells.as_slice()
     } else {
-        vec![0..line.len]
+        &default_cell
     };
     let cell_width = (width - inset) / cells.len() as f32;
+    let available = (cell_width - if table { 20. } else { 8. }).max(20.);
+    let mut uses = math::FormulaUses::default();
+    let atoms = if line.kind == LineKind::Rule && !editing_rule {
+        Vec::new()
+    } else {
+        typography::atoms(
+            line,
+            revealed_math,
+            font_size,
+            available,
+            formulas,
+            &mut uses,
+        )
+    };
     let mut rows = Vec::new();
     let mut max_height = row_height;
     for (cell, source) in cells.iter().enumerate() {
-        let glyphs: Vec<Glyph> = line
-            .glyphs
-            .iter()
-            .filter(|g| g.source.start >= source.start && g.source.end <= source.end)
-            .cloned()
-            .collect();
-        let table = matches!(line.kind, LineKind::Table { .. });
-        let x = inset + cell as f32 * cell_width + if table { 10. } else { 0. };
-        let available = (cell_width - if table { 20. } else { 8. }).max(20.);
-        let (measured, bytes) = shape(&glyphs, line.kind, font_size, theme, window);
+        let tail = &atoms[atoms.partition_point(|a| a.source().start < source.start)..];
+        let glyphs = &tail[..tail.partition_point(|a| a.source().end <= source.end)];
+        let measured = RichRow::shape(glyphs, line.kind, font_size, theme, window);
+        // Short rows need only explicit breaks around block formulas and <br>.
+        let breaks = if measured.width() > available {
+            typography::WrapPoints::new(glyphs)
+        } else {
+            typography::WrapPoints::default()
+        };
         let mut start = 0;
-        let mut sub = 0;
+        let mut y = 0.;
         loop {
-            let origin = measured.x_for_index(bytes[start]);
-            let mut end = start;
-            let mut last_break = None;
-            while end < glyphs.len() {
-                if glyphs[end].text == "\n" {
-                    end += 1;
-                    break;
-                }
-                if end > start
-                    && f32::from(measured.x_for_index(bytes[end + 1]) - origin) > available
-                {
-                    break;
-                }
-                if glyphs[end].text.chars().all(char::is_whitespace) {
-                    last_break = Some(end + 1);
-                }
-                end += 1;
-            }
-            if end < glyphs.len() {
-                if let Some(b) = last_break.filter(|b| *b > start) {
-                    end = b;
-                }
-            }
+            let end = breaks.row_end(glyphs, &measured.positions, start, available);
             let slice = &glyphs[start..end];
-            let (shaped, boundaries) = shape(slice, line.kind, font_size, theme, window);
+            let shaped = if start == 0 && end == glyphs.len() {
+                measured.clone()
+            } else {
+                RichRow::shape(slice, line.kind, font_size, theme, window)
+            };
             let a = if start == 0 {
                 source.start
             } else {
-                glyphs[start].source.start
+                glyphs[start].source().start
             };
             let b = if end == glyphs.len() {
                 source.end
             } else {
-                glyphs[end].source.start
+                glyphs[end].source().start
             };
-            let mut positions = vec![0.; b.saturating_sub(a) + 1];
+            let mut positions = vec![shaped.width(); b - a + 1];
             let mut filled = a;
             for (i, glyph) in slice.iter().enumerate() {
-                let x0 = f32::from(shaped.x_for_index(boundaries[i]));
-                let x1 = f32::from(shaped.x_for_index(boundaries[i + 1]));
-                for col in filled..glyph.source.end.min(b) {
-                    positions[col - a] = x0;
+                let range = glyph.source();
+                let x = shaped.positions[i];
+                if filled < range.end {
+                    positions[filled - a..range.end - a].fill(x);
                 }
-                positions[glyph.source.end.min(b) - a] = x1;
-                filled = glyph.source.end.min(b);
+                if glyph.math().is_some() {
+                    for col in range.clone() {
+                        positions[col - a] = x
+                            + (shaped.positions[i + 1] - x) * (col - range.start) as f32
+                                / range.len() as f32;
+                    }
+                }
+                filled = filled.max(range.end);
             }
-            for col in filled..=b {
-                positions[col - a] = f32::from(shaped.width);
-            }
-            let ink_center_y = ink_center_y(&shaped, row_height, window);
+            let height = row_height.max(shaped.ascent + shaped.descent);
+            let slack = (available - shaped.width()).max(0.);
+            use zmark_core::live::Alignment;
+            let display = matches!(slice, [atom] if atom.display_math());
+            let padding = if display { font_size * 0.35 } else { 0. };
+            let align = match line.alignments.get(cell) {
+                Some(Alignment::Right) => slack,
+                Some(Alignment::Center) => slack * 0.5,
+                _ if display => slack * 0.5,
+                _ => 0.,
+            };
+            let x = inset + cell as f32 * cell_width + if table { 10. } else { 0. } + align;
+            let ink_center_y = shaped.ink_center(height, window);
             rows.push(Row {
                 shaped,
                 source: a..b,
                 positions: Arc::new(positions),
                 x,
-                y: top + sub as f32 * row_height,
-                width: available,
-                height: row_height,
+                y: top + y + padding,
+                width: available - align,
+                height,
                 ink_center_y,
             });
-            sub += 1;
+            y += height + 2. * padding;
             if end >= glyphs.len() {
                 break;
             }
             start = end;
         }
-        max_height = max_height.max(sub as f32 * row_height);
+        max_height = max_height.max(y);
     }
     let mut height = max_height + line_padding(line.kind);
+    if atoms.is_empty() && line.math.iter().any(|m| m.lines_before > 0) && revealed_math.is_none() {
+        // The formula occupies its opening row. Keep continuation lines as
+        // keyboard-accessible source locations without reserving empty paragraphs.
+        for row in &mut rows {
+            row.height = 2.;
+            row.y = 0.;
+            row.ink_center_y = 1.;
+        }
+        height = 2.;
+    }
     if line.kind == LineKind::TableSeparator {
         rows.clear();
         height = 2.;
     }
-    if line.kind == LineKind::Rule {
+    if line.kind == LineKind::Rule && !editing_rule {
         for row in &mut rows {
             row.positions = Arc::new(vec![width - 2.; line.len + 1]);
             row.height = 28.;
@@ -671,13 +719,49 @@ fn layout_line(
         }
         height = 28.;
     }
+    // Attach a single preview to the closing source row. It has no source
+    // positions, so navigation, selection and IME stay in the actual TeX.
+    let preview = revealed_math
+        .map(|i| &line.math[i])
+        .filter(|s| s.lines_after == 0 && !s.tex.trim().is_empty())
+        .and_then(|span| {
+            let cell = cells
+                .iter()
+                .position(|c| c.contains(&span.source.start))
+                .unwrap_or(0);
+            let atom = typography::equation(span, font_size, available, formulas, &mut uses)?;
+            let preview_theme = ThemeColors {
+                bg: theme.code_bg,
+                ..theme.clone()
+            };
+            let shaped = RichRow::shape(&[atom], line.kind, font_size, &preview_theme, window);
+            let preview_height = row_height.max(shaped.ascent + shaped.descent) + font_size * 0.65;
+            let preview = EquationPreview {
+                shaped,
+                x: inset + cell as f32 * cell_width,
+                y: height,
+                width: cell_width,
+                height: preview_height,
+            };
+            height += preview_height;
+            Some(preview)
+        });
     // Reserve image height before the asynchronous decode. It stays stable as the
     // image arrives, so text below it doesn't jump while typing or scrolling.
     height += (line.images.len()
         + usize::from(line.diagram.is_some())
         + usize::from(line.kind == LineKind::Toc)) as f32
         * 240.;
-    Layout { rows, height }
+    uses.finish();
+    Layout {
+        formulas: uses,
+        preview,
+        rows,
+        height,
+        revealed_math,
+        delimiters,
+        editing_rule,
+    }
 }
 
 impl WorkspaceView {
@@ -836,14 +920,13 @@ impl WorkspaceView {
         };
         let (line, start) = self.state.editor.position_for_offset(a);
         let (end_line, end) = self.state.editor.position_for_offset(b);
-        if line != end_line
-            || self
-                .live_line(line)
-                .is_none_or(|l| matches!(l.kind, LineKind::Code | LineKind::Fence))
-        {
+        let Some(projected) = self.live_line(line) else {
+            return false;
+        };
+        if line != end_line || matches!(projected.kind, LineKind::Code | LineKind::Fence) {
             return false;
         }
-        let range = empty_inline_range(&self.state.editor.lines[line], start..end);
+        let range = projected.deletion_range(start..end);
         let base = a - start;
         let _ = self
             .state
@@ -857,10 +940,8 @@ impl WorkspaceView {
         self.live_line(line)?
             .glyphs
             .iter()
-            .find(|g| g.source.start <= col && g.source.end >= col)?
-            .style
-            .link
-            .clone()
+            .filter(|g| g.source.start <= col && g.source.end >= col)
+            .find_map(|g| g.style.link.as_deref().map(str::to_owned))
     }
 
     pub(super) fn live_table_tab(&mut self, back: bool) -> bool {
@@ -941,7 +1022,10 @@ impl WorkspaceView {
         let row = rows
             .iter()
             .min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
-        let line = self.live_line(row.visual.physical_line_idx)?;
+        let physical = row.visual.physical_line_idx;
+        let base = self.live_line(physical)?;
+        let line =
+            base.with_delimiters(&base.revealed_delimiters(physical, self.live_editor.edit_cursor));
         let x = f32::from(position.x - row.bounds.left());
         let stops: Vec<usize> = line
             .stops()
@@ -971,6 +1055,8 @@ impl WorkspaceView {
         let Some(projected) = self.live_editor.lines.get(line).cloned() else {
             return false;
         };
+        let delimiters = projected.revealed_delimiters(line, Some((line, col)));
+        let projected = projected.with_delimiters(&delimiters);
         let stops = projected.stops();
         let count = self.state.editor.lines.len();
         let mut target = None;
@@ -1066,10 +1152,7 @@ impl WorkspaceView {
                 };
                 if let Some(glyph) = glyph {
                     let offset = self.state.editor.offset_for_position((line, 0));
-                    let mut range = glyph.source.clone();
-                    if !matches!(projected.kind, LineKind::Code | LineKind::Fence) {
-                        range = empty_inline_range(&self.state.editor.lines[line], range);
-                    }
+                    let range = projected.deletion_range(glyph.source.clone());
                     let _ = self.state.editor.replace_ranges(
                         &[offset + range.start..offset + range.end],
                         &[String::new()],
@@ -1096,6 +1179,31 @@ impl WorkspaceView {
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
                 let trimmed = raw.trim_start();
+                if !shift
+                    && projected.math_block_opener
+                    && raw.trim_end() == "$$"
+                    && col == self.state.editor.line_len(line)
+                {
+                    let eol = if self.state.editor.lines.iter().any(|s| s.ends_with('\r')) {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
+                    let next_is_closer = self
+                        .state
+                        .editor
+                        .lines
+                        .get(line + 1)
+                        .is_some_and(|s| s.trim_end_matches('\r') == "$$");
+                    let insertion = if next_is_closer {
+                        eol.to_owned()
+                    } else {
+                        format!("{eol}{eol}$$")
+                    };
+                    self.state.editor.insert_text(&insertion);
+                    self.state.editor.set_cursor(line + 1, 0);
+                    return true;
+                }
                 let prefix = if projected.task.is_some() {
                     Some(format!("{indent}- [ ] "))
                 } else if projected.bullet.as_deref() == Some("•") {
@@ -1179,7 +1287,9 @@ impl WorkspaceView {
         );
         if self.source_composition.is_none() && self.state.editor.selection().is_none() {
             let (line, col) = self.state.editor.cursor();
-            if let Some(stops) = self.live_line(line).map(LiveLine::stops) {
+            if let Some(projected) = self.live_line(line) {
+                let markers = projected.revealed_delimiters(line, Some((line, col)));
+                let stops = projected.with_delimiters(&markers).stops();
                 if stops.binary_search(&col).is_err() {
                     if let Some(next) = stops.into_iter().find(|c| *c >= col) {
                         self.state.editor.set_cursor(line, next);
@@ -1188,6 +1298,10 @@ impl WorkspaceView {
             }
         }
         let cursor = self.source_display_cursor();
+        self.live_editor.edit_cursor = (window.is_window_active()
+            && self.focus_handle.is_focused(window)
+            && self.state.editor.selection().is_none())
+        .then_some(cursor);
         let identity = (self.state.editor.revision, cursor.0, cursor.1);
         let reveal = self.live_editor.reveal
             || self
@@ -1309,6 +1423,7 @@ impl WorkspaceView {
         let marked = self.source_marked_range();
         let view = cx.entity().clone();
         let mut elements = Vec::new();
+        let mut requests: Vec<Arc<math::Request>> = Vec::new();
         for index in first..last {
             let layout = self.live_editor.ensure_layout(
                 index,
@@ -1318,6 +1433,16 @@ impl WorkspaceView {
                 &theme,
                 window,
             );
+            if self.live_editor.formula_task.is_none() && requests.len() < 4 {
+                for r in &layout.formulas.pending {
+                    if !requests.iter().any(|existing| Arc::ptr_eq(existing, r)) {
+                        requests.push(r.clone());
+                        if requests.len() == 4 {
+                            break;
+                        }
+                    }
+                }
+            }
             let line = self.live_editor.lines[index].clone();
             let top = self.live_editor.tops[index];
             let offset = self.live_editor.offsets[index];
@@ -1362,7 +1487,17 @@ impl WorkspaceView {
                         this.source_mouse_down(event, window, cx);
                     }),
                 );
-            if line.kind == LineKind::Rule {
+            for level in 1..line.quote_depth.min((width * 0.4 / 16.) as usize + 1) {
+                block = block.child(
+                    div()
+                        .absolute()
+                        .left(px(level as f32 * 16.))
+                        .h_full()
+                        .w(px(2.))
+                        .bg(theme.text_muted),
+                );
+            }
+            if line.kind == LineKind::Rule && !layout.editing_rule {
                 block = block.child(
                     div()
                         .absolute()
@@ -1458,6 +1593,8 @@ impl WorkspaceView {
                         });
                     },
                     move |bounds, _, window, cx| {
+                        row.shaped
+                            .paint_background(bounds.origin, row.height, window, cx);
                         for selected in selected.iter() {
                             let a = selected.start.max(base);
                             let b = selected.end.min(base + source_len);
@@ -1473,14 +1610,7 @@ impl WorkspaceView {
                                 ));
                             }
                         }
-                        let _ = row.shaped.paint(
-                            bounds.origin,
-                            px(row.height),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        row.shaped.paint(bounds.origin, row.height, window, cx);
                         if let Some(mark) = &marked {
                             let a = mark.start.max(base);
                             let b = mark.end.min(base + source_len);
@@ -1510,6 +1640,42 @@ impl WorkspaceView {
                 .w(px(layout.rows[sub].width))
                 .h(px(layout.rows[sub].height));
                 block = block.child(paint);
+            }
+            if let Some(preview) = &layout.preview {
+                let preview = preview.clone();
+                block = block.child(
+                    div()
+                        .absolute()
+                        .left(px(preview.x))
+                        .top(px(preview.y))
+                        .w(px(preview.width))
+                        .h(px(preview.height))
+                        .rounded(px(4.))
+                        .bg(theme.code_bg)
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    let left = ((f32::from(bounds.size.width)
+                                        - preview.shaped.width())
+                                        * 0.5)
+                                        .max(0.);
+                                    let origin = bounds.origin + point(px(left), px(0.));
+                                    preview.shaped.paint_background(
+                                        origin,
+                                        preview.height,
+                                        window,
+                                        cx,
+                                    );
+                                    preview.shaped.paint(origin, preview.height, window, cx);
+                                },
+                            )
+                            .size_full(),
+                        ),
+                );
             }
             for (image_index, url) in line.images.iter().enumerate() {
                 let state = self.local_images.lock().unwrap().request(url);
@@ -1654,6 +1820,16 @@ impl WorkspaceView {
             }
             elements.push(block.into_any_element());
         }
+        if !requests.is_empty() {
+            let finished = self.live_editor.formulas.submit(requests);
+            self.live_editor.formula_task = Some(cx.spawn(async move |this, cx| {
+                let _ = finished.await;
+                let _ = this.update(cx, |view, cx| {
+                    view.live_editor.formula_task = None;
+                    cx.notify();
+                });
+            }));
+        }
         self.live_editor.rebuild_tops();
         let total = self.live_editor.tops.last().copied().unwrap_or(PAGE_TOP) + PAGE_BOTTOM;
         let presentation = self.live_editor.presentation.clone();
@@ -1780,30 +1956,6 @@ impl WorkspaceView {
                 .size_full(),
             )
             .into_any_element()
-    }
-}
-
-fn empty_inline_range(raw: &str, mut range: Range<usize>) -> Range<usize> {
-    let chars: Vec<char> = raw.chars().collect();
-    // Removing the last visible character also removes its now-empty wrapper in
-    // the same undo transaction (e.g. **a** -> empty, not a Markdown rule).
-    loop {
-        let mut expanded = false;
-        for marker in ["**", "__", "~~", "`", "*", "_"] {
-            let m: Vec<char> = marker.chars().collect();
-            if range.start >= m.len()
-                && range.end + m.len() <= chars.len()
-                && chars[range.start - m.len()..range.start] == m
-                && chars[range.end..range.end + m.len()] == m
-            {
-                range = range.start - m.len()..range.end + m.len();
-                expanded = true;
-                break;
-            }
-        }
-        if !expanded {
-            return range;
-        }
     }
 }
 

@@ -9,3 +9,4 @@ mod rework4_stage_a_test;
 mod sync_scroll_test;
 
 mod outliner_test;
+mod live_markdown_test;

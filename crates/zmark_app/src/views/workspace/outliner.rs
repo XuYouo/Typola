@@ -1817,12 +1817,18 @@ fn outline_text(text: &str, done: Option<bool>, theme: &crate::theme::ThemeColor
             highlights.push((
                 start..display.len(),
                 HighlightStyle {
-                    font_weight: (glyph.style.bold
-                        || matches!(line.kind, zmark_core::live::LineKind::Heading(_)))
-                    .then_some(FontWeight::SEMIBOLD),
+                    font_weight: if glyph.style.bold { Some(FontWeight::BOLD) }
+                        else { matches!(line.kind, zmark_core::live::LineKind::Heading(_)).then_some(FontWeight::SEMIBOLD) },
                     font_style: glyph.style.italic.then_some(FontStyle::Italic),
-                    color: glyph.style.link.as_ref().map(|_| theme.accent),
-                    background_color: glyph.style.code.then_some(theme.code_bg),
+                    color: glyph.style.link.as_ref().map(|_| theme.syntax_link),
+                    background_color: if glyph.style.mark { Some(theme.bg.blend(theme.accent.opacity(0.25))) }
+                        else { glyph.style.code.then_some(theme.code_bg) },
+                    underline: (glyph.style.underline || glyph.style.link.is_some()).then_some(UnderlineStyle {
+                        thickness: px(1.), ..Default::default()
+                    }),
+                    strikethrough: glyph.style.strike.then_some(StrikethroughStyle {
+                        thickness: px(1.), ..Default::default()
+                    }),
                     ..Default::default()
                 },
             ));
