@@ -50,6 +50,12 @@
 
 Outline notebooks appear alongside Markdown files in the sidebar with a distinct outline icon; click a file to edit it directly. Sidebar file labels hide extensions and metadata companions. Create a notebook from the sidebar “+” or a folder's context menu. The native editor supports nesting, folding, zoom, branch reordering, tasks, stars, links/backlinks and mirrors within a notebook, search, daily journal nodes, and Markdown/OPML import and export. Notes use a readable `.md` file with a companion `.md.zmark.json` for node identities and metadata; move both files together. See [format, interaction guide and current scope](docs/adr/0044-file-backed-outliner.md).
 
+### LaTeX and live PDF preview
+
+Open a `.tex` file or choose **New LaTeX document** from the sidebar **+** menu. The title bar switches between source, side-by-side editing, and PDF preview. After a 350 ms typing pause, ZMark builds the current buffers with local `latexmk`. A successful build updates the current page. On an error, the diagnostic appears above the last successful PDF. Use the download button to export the compiled PDF.
+
+The project tree shows editable chapters, bibliographies, document classes, and styles. In a multi-file project, use `% !TeX root = ../main.tex` to select the main document. LuaLaTeX is the default. Set `% !TeX program = xelatex` or `pdflatex` in the main file to choose another engine. Install a TeX distribution with `latexmk` and the selected engine. macOS draws PDFs with Core Graphics. Windows and Linux also require Poppler's `pdfinfo` and `pdftoppm` on PATH.
+
 ## Architecture & Tech Stack
 
 ```mermaid

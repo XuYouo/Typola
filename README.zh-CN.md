@@ -47,6 +47,12 @@
 
 ---
 
+### LaTeX 与实时 PDF 预览
+
+打开已有的 `.tex`，或从侧栏的「＋」选择「新建 LaTeX 文档」。标题栏的源码、双栏、预览图标分别用于编辑源码、对照 PDF 和单独阅读 PDF。在双栏中停笔约 350 毫秒后，ZMark 会将未保存的修改交给本机 `latexmk`。成功后自动刷新当前页，编译出错时显示诊断并保留上一版 PDF。点击下载图标可选择 PDF 的导出位置。
+
+LaTeX 工程侧栏保留章节、参考文献、文档类和样式等源文件。多文件项目可在章节或文献文件顶部写 `% !TeX root = ../main.tex`。默认引擎为 LuaLaTeX，主文件可以用 `% !TeX program = xelatex` 或 `pdflatex` 选择引擎。编译需要安装包含 `latexmk` 和所选引擎的 TeX 发行版。macOS 使用系统 PDF 绘制，Windows 和 Linux 还需要在 PATH 中提供 Poppler 的 `pdfinfo` 和 `pdftoppm`。
+
 ## 架构与技术栈
 
 ```mermaid

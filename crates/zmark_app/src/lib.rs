@@ -7,6 +7,7 @@ pub mod actions;
 pub mod assets;
 pub mod editor_engine;
 pub mod frame_probe;
+mod latex;
 pub mod local_images;
 #[cfg(target_os = "macos")]
 pub mod native_menu;

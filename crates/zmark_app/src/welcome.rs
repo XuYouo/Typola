@@ -4,7 +4,7 @@ use zmark_core::i18n::SupportedLocale;
 
 pub fn initial_document(path: Option<PathBuf>, locale: SupportedLocale) -> Document {
     match path {
-        Some(path) => Document::from_file(path).unwrap_or_else(|_| Document::new_scratch()),
+        Some(path) => path.canonicalize().and_then(Document::from_file).unwrap_or_else(|_| Document::new_scratch()),
         None => document(locale),
     }
 }

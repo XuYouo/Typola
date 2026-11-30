@@ -227,7 +227,7 @@ fn rebuild(p: &Preferences, s: &I18nStrings, fonts: &[String], cx: &App) {
             MenuItem::action(s.new_file, actions::NewDraft),
             MenuItem::action(s.open_file, actions::OpenFileDialog),
             MenuItem::action(s.save_file, actions::SaveFile),
-            MenuItem::action(s.export_html, actions::ExportHtml),
+            MenuItem::action(s.export_document, actions::ExportHtml),
             MenuItem::separator(),
             MenuItem::action(label("关闭文档", "Close Document"), actions::CloseActiveDoc),
         ]),

@@ -9,7 +9,31 @@ pub fn is_outline_metadata(path: &Path) -> bool {
 
 /// Presentation only: keep the real filename for IO, search, rename and tooltips.
 pub fn file_label(name: &str) -> &str {
+    if is_latex_source(Path::new(name)) { return name; }
     Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name)
+}
+
+pub fn is_tex_document(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("tex") || ext.eq_ignore_ascii_case("ltx"))
+}
+
+pub fn is_latex_source(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    matches!(ext.to_ascii_lowercase().as_str(),
+        "tex" | "ltx" | "bib" | "sty" | "cls" | "bst" | "bbx" | "cbx" | "lbx" |
+        "clo" | "def" | "cfg" | "dtx" | "ins" | "tikz" | "pgf" | "ist")
+}
+
+/// A .cfg alone is common outside TeX projects.
+pub fn is_latex_editor(path: &Path, root: Option<&Path>) -> bool {
+    is_latex_source(path) && (!path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cfg"))
+        || path.parent().is_some_and(|dir| dir.ancestors().take_while(|p| p.starts_with(root.unwrap_or(dir))).any(contains_tex_document)))
+}
+
+pub fn contains_tex_document(dir: &Path) -> bool {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry|
+        is_tex_document(&entry.path()) && entry.file_type().is_ok_and(|kind| kind.is_file()))
 }
 
 /// File types supported by the sidebar and external file drops.
@@ -19,6 +43,7 @@ pub fn is_supported_text(path: &Path) -> bool {
     if matches!(name.as_str(), "dockerfile" | "makefile" | "justfile" | ".gitignore" | ".gitattributes" | ".editorconfig" | ".env") {
         return true;
     }
+    if is_latex_source(path) { return true; }
     if path.extension().is_none() { return true; }
     matches!(path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
         "md" | "markdown" | "txt" | "text" | "rst" | "adoc" | "properties" | "rs" | "py" | "pyi" | "js" | "jsx" | "ts" | "tsx" |

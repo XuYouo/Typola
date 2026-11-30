@@ -84,6 +84,23 @@ cat << EOF > "$BUNDLE_DIR/Contents/Info.plist"
                 <string>public.plain-text</string>
             </array>
         </dict>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>LaTeX Source</string>
+            <key>CFBundleTypeRole</key>
+            <string>Editor</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>org.tug.tex</string>
+                <string>org.tug.ltx</string>
+                <string>org.tug.tex.bibtex</string>
+                <string>org.tug.sty</string>
+                <string>org.tug.cls</string>
+                <string>org.tug.bst</string>
+            </array>
+        </dict>
     </array>
 </dict>
 </plist>

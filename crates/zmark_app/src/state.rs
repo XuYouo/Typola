@@ -1749,6 +1749,10 @@ impl AppState {
     }
 
     pub fn create_file_in_dir(&mut self, dir: &std::path::Path) -> Result<std::path::PathBuf, std::io::Error> {
+        self.create_source_in_dir(dir, false)
+    }
+
+    pub fn create_source_in_dir(&mut self, dir: &Path, latex: bool) -> std::io::Result<PathBuf> {
         if !dir.is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -1756,17 +1760,27 @@ impl AppState {
             ));
         }
 
-        let mut candidate = dir.join("Untitled.md");
+        let ext = if latex { "tex" } else { "md" };
+        let mut template = tempfile::NamedTempFile::new_in(dir)?;
+        if latex {
+            use std::io::Write;
+            template.write_all(b"\\documentclass{article}\n\\begin{document}\nHello, LaTeX!\n\\end{document}\n")?;
+        }
+        let mut candidate = dir.join(format!("Untitled.{ext}"));
         let mut counter = 1;
         loop {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            match template.persist_noclobber(&candidate) {
                 Ok(_) => break,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    candidate = dir.join(format!("Untitled {}.md", counter));
+                Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    template = err.file;
+                    candidate = dir.join(format!("Untitled {counter}.{ext}"));
                     counter += 1;
                 }
-                Err(error) => return Err(error),
+                Err(err) => return Err(err.error),
             }
+        }
+        if latex {
+            if let Some(index) = self.find_root_index_for_path(dir) { self.refresh_root(index); }
         }
         self.open_file(candidate.clone())?;
         Ok(candidate)
@@ -2168,17 +2182,22 @@ impl AppState {
     }
 
     pub fn has_search_matches(&self) -> bool {
+        self.has_visible_search_matches(false)
+    }
+
+    pub fn has_visible_search_matches(&self, latex_only: bool) -> bool {
         if self.search_query.is_empty() {
             return true;
         }
         let q = self.search_query.to_lowercase();
         for root in &self.workspace_roots {
-            if node_tree_has_match(&root.tree, &q) {
+            if node_tree_has_visible_match(&root.tree, &q, latex_only) {
                 return true;
             }
         }
         for key in &self.loose_docs() {
             if let DocKey::Path(p) = key {
+                if latex_only && !zmark_core::file_ops::is_latex_source(p) { continue; }
                 if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
                     if name.to_lowercase().contains(&q) {
                         return true;
@@ -2187,7 +2206,7 @@ impl AppState {
             }
         }
         for open_doc in &self.open_docs {
-            if open_doc.key.is_scratch() {
+            if !latex_only && open_doc.key.is_scratch() {
                 let title = open_doc.doc.display_name_with_fallback(self.strings.untitled_file);
                 if title.to_lowercase().contains(&q) {
                     return true;
@@ -2329,6 +2348,15 @@ impl SearchJob {
     }
 }
 
+fn filter_latex_project_entries(entries: &mut Vec<(PathBuf, String, fs::FileType)>, inherited: bool) -> bool {
+    let latex = inherited || entries.iter().any(|(path, _, kind)|
+        kind.is_file() && zmark_core::file_ops::is_tex_document(path));
+    if latex {
+        entries.retain(|(path, _, kind)| kind.is_dir() || zmark_core::file_ops::is_latex_source(path));
+    }
+    latex
+}
+
 pub fn scan_dir_for_search(
     dir: &Path,
     depth: usize,
@@ -2339,6 +2367,22 @@ pub fn scan_dir_for_search(
     files_used: &mut usize,
     is_truncated: &mut bool,
     expanded_paths: &mut HashSet<PathBuf>,
+) -> (Vec<FileTreeNode>, bool) {
+    let latex_parent = dir.ancestors().skip(1).take(depth).any(zmark_core::file_ops::contains_tex_document);
+    scan_dir_for_search_in_project(dir, depth, max_depth, query_lower, budget, entries_used, files_used, is_truncated, expanded_paths, latex_parent)
+}
+
+fn scan_dir_for_search_in_project(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    query_lower: &str,
+    budget: &mut ScanBudget,
+    entries_used: &mut usize,
+    files_used: &mut usize,
+    is_truncated: &mut bool,
+    expanded_paths: &mut HashSet<PathBuf>,
+    latex_parent: bool,
 ) -> (Vec<FileTreeNode>, bool) {
     if depth > max_depth {
         return (Vec::new(), false);
@@ -2373,6 +2417,8 @@ pub fn scan_dir_for_search(
         dir_entries.push((p, name, file_type));
     }
 
+    let latex = filter_latex_project_entries(&mut dir_entries, latex_parent);
+
     dir_entries.sort_by(|a, b| {
         match (a.2.is_dir(), b.2.is_dir()) {
             (true, false) => std::cmp::Ordering::Less,
@@ -2394,7 +2440,7 @@ pub fn scan_dir_for_search(
 
             let name_matches = name.to_lowercase().contains(query_lower);
             let (children, child_has_match) = if depth < max_depth {
-                scan_dir_for_search(
+                scan_dir_for_search_in_project(
                     &p,
                     depth + 1,
                     max_depth,
@@ -2404,6 +2450,7 @@ pub fn scan_dir_for_search(
                     files_used,
                     is_truncated,
                     expanded_paths,
+                    latex,
                 )
             } else {
                 (Vec::new(), false)
@@ -2532,12 +2579,16 @@ pub fn apply_expanded_paths(nodes: &mut [FileTreeNode], set: &HashSet<PathBuf>) 
 }
 
 pub fn node_tree_has_match(nodes: &[FileTreeNode], q: &str) -> bool {
+    node_tree_has_visible_match(nodes, q, false)
+}
+
+pub fn node_tree_has_visible_match(nodes: &[FileTreeNode], q: &str, latex_only: bool) -> bool {
     for node in nodes {
         if node.is_dir {
-            if node.name.to_lowercase().contains(q) || node_tree_has_match(&node.children, q) {
+            if node.name.to_lowercase().contains(q) || node_tree_has_visible_match(&node.children, q, latex_only) {
                 return true;
             }
-        } else if node.name.to_lowercase().contains(q) {
+        } else if (!latex_only || zmark_core::file_ops::is_latex_source(&node.path)) && node.name.to_lowercase().contains(q) {
             return true;
         }
     }
@@ -2633,6 +2684,18 @@ pub fn scan_root_layer(
     expanded_paths: &HashSet<PathBuf>,
     max_depth: usize,
 ) -> (Vec<FileTreeNode>, bool) {
+    let latex_parent = dir.ancestors().skip(1).take(depth).any(zmark_core::file_ops::contains_tex_document);
+    scan_root_layer_in_project(dir, depth, budget, expanded_paths, max_depth, latex_parent)
+}
+
+fn scan_root_layer_in_project(
+    dir: &Path,
+    depth: usize,
+    budget: &mut ScanBudget,
+    expanded_paths: &HashSet<PathBuf>,
+    max_depth: usize,
+    latex_parent: bool,
+) -> (Vec<FileTreeNode>, bool) {
     if depth > max_depth {
         return (Vec::new(), false);
     }
@@ -2667,6 +2730,8 @@ pub fn scan_root_layer(
         dir_entries.push((p, name, file_type));
     }
 
+    let latex = filter_latex_project_entries(&mut dir_entries, latex_parent);
+
     dir_entries.sort_by(|a, b| {
         match (a.2.is_dir(), b.2.is_dir()) {
             (true, false) => std::cmp::Ordering::Less,
@@ -2686,7 +2751,7 @@ pub fn scan_root_layer(
             }
             let is_expanded = expanded_paths.contains(&p);
             let (children, child_truncated) = if is_expanded && depth < max_depth {
-                scan_root_layer(&p, depth + 1, budget, expanded_paths, max_depth)
+                scan_root_layer_in_project(&p, depth + 1, budget, expanded_paths, max_depth, latex)
             } else {
                 (Vec::new(), false)
             };

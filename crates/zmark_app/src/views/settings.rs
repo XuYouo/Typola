@@ -2062,7 +2062,7 @@ pub fn shortcut_rows(strings: &I18nStrings) -> [(String, String); 5] {
     [
         (hint("O"), strings.open_file.to_string()),
         (hint("S"), strings.save_file.to_string()),
-        (format!("⇧{}", hint("E")), strings.export_html.to_string()),
+        (format!("⇧{}", hint("E")), strings.export_document.to_string()),
         (hint("B"), strings.directory_drawer.to_string()),
         (hint(","), strings.settings.to_string()),
     ]

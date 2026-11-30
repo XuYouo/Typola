@@ -19,6 +19,7 @@ use crate::views::preview::PreviewScrollState;
 use crate::views::settings::SettingsPage;
 use crate::views::sidebar_layout;
 
+mod latex;
 mod source;
 mod find;
 mod tabs;
@@ -141,6 +142,7 @@ fn folder_rows_in(nodes: &[crate::state::FileTreeNode]) -> usize {
 
 pub struct WorkspaceView {
     pub state: AppState,
+    latex: latex::LatexPreview,
     sidebar_selection: crate::views::sidebar_selection::SharedSelection,
     sidebar_busy: bool,
     find: find::FindState,
@@ -362,6 +364,7 @@ impl WorkspaceView {
             split_scrollbar_content_height: Rc::new(Cell::new(None)),
             sync_scroll_target: None,
             sync_scroll_task: None,
+            latex: Default::default(),
             preview_doc,
             preview_list,
             preview_snapshots: std::collections::HashMap::new(),
@@ -792,7 +795,7 @@ impl WorkspaceView {
                         this.start_warm_coordination_task(cx);
                     }
                     this.invalidate_preview_list();
-                    if this.state.view_mode == ViewMode::Split {
+                    if !this.latex.enabled && this.state.view_mode == ViewMode::Split {
                         this.align_preview_to_cursor();
                     }
                     cx.notify();
@@ -819,7 +822,7 @@ impl WorkspaceView {
             self.syntax_warm_pending = true;
             self.invalidate_preview_list();
             self.retarget_block_edit();
-            if self.state.view_mode == ViewMode::Split {
+            if !self.latex.enabled && self.state.view_mode == ViewMode::Split {
                 self.align_preview_to_cursor();
             }
         }
@@ -1571,7 +1574,7 @@ impl WorkspaceView {
     ) {
         self.cancel_pending_preview_seek();
         self.end_preview_scroll_drag();
-        if self.state.view_mode != ViewMode::Split
+        if self.latex.enabled || self.state.view_mode != ViewMode::Split
             || self.state.doc().is_parse_stale()
             || self.state.doc().parsed.anchors.is_empty()
         {
@@ -1670,7 +1673,7 @@ impl WorkspaceView {
     ) {
         self.cancel_pending_preview_seek();
         self.end_preview_scroll_drag();
-        if self.state.view_mode != ViewMode::Split
+        if self.latex.enabled || self.state.view_mode != ViewMode::Split
             || self.state.doc().is_parse_stale()
             || self.state.doc().parsed.anchors.is_empty()
         {
@@ -1711,7 +1714,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.view_mode != ViewMode::Split
+        if self.latex.enabled || self.state.view_mode != ViewMode::Split
             || self.state.doc().is_parse_stale()
             || self.state.doc().parsed.anchors.is_empty()
         {
@@ -2053,6 +2056,9 @@ impl WorkspaceView {
     /// A new document starts from a preview scrolled to the top, parsing only if needed.
     /// Reclaims GPU texture memory by dropping any active HiDPI lightbox image.
     pub fn on_document_swapped(&mut self, mut window: Option<&mut Window>, cx: &mut App) {
+        if self.latex.enabled { self.preview_focused = false; }
+        self.reset_latex(window.as_deref_mut(), cx);
+        self.state.view_mode = ViewMode::Source;
         if let Some((_, previous_focus)) = &mut self.settings_page {
             *previous_focus = self.focus_handle.clone();
         }
@@ -2064,9 +2070,6 @@ impl WorkspaceView {
             if let Some(render) = &image.render { cx.drop_image(render.clone(), window.as_deref_mut()); }
         }
         self.find.invalidate();
-        if self.state.doc().path.as_ref().is_some_and(|p| !zmark_core::file_ops::is_markdown(p)) {
-            self.state.view_mode = ViewMode::Source;
-        }
         self.is_renaming = false;
         self.rename_target = None;
         self.parse_task = None;
@@ -2154,10 +2157,9 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub fn set_view_mode(&mut self, _mode: ViewMode, cx: &mut Context<Self>) {
-        // Old action IDs remain readable in saved shortcut preferences. All
-        // documents now use one editor; Markdown chooses its rich projection.
-        let mode = ViewMode::Source;
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        let mode = if self.latex.enabled { mode } else { ViewMode::Source };
+        if self.latex.enabled { self.latex.mode = mode; }
         if mode == ViewMode::Source {
             self.exit_block_edit(cx);
         }
@@ -2168,9 +2170,6 @@ impl WorkspaceView {
         self.cancel_synced_scroll();
         self.editor_scrollbar_dragging.set(false);
         self.split_scrollbar_content_height.set(None);
-        if mode != ViewMode::Source && self.state.parse_is_stale() {
-            self.parse_now_and_refresh();
-        }
         self.preview_selection = None;
         self.is_preview_selecting = false;
         self.preview_focused = false;
@@ -2949,6 +2948,7 @@ impl WorkspaceView {
     /// nothing for drafts; this always opens the native save panel, writes off
     /// the UI thread and shows a dismissible success notice.
     pub fn trigger_export_html(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.latex.enabled { self.export_latex(cx); return; }
         if self.state.active.is_none() {
             return;
         }
@@ -3676,7 +3676,7 @@ impl WorkspaceView {
             os,
         );
         let tip_export = crate::actions::label_with_shortcut(
-            strings.export_html,
+            if self.latex.enabled { strings.export_pdf } else { strings.export_html },
             prefs,
             zmark_core::config::ShortcutActionId::ExportHtml,
             os,
@@ -3930,9 +3930,10 @@ impl WorkspaceView {
                                     ))
                                 },
                             )
+                            .when(self.latex.enabled, |el| el.child(self.latex_modes(cx)))
                             .when(self.find.open, |el| {
                                 let canvas_width = viewport_w - self.visible_drawer_width();
-                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - 160.).clamp(180., 296.);
+                                let find_width = (canvas_width - f32::from(header_pl) - f32::from(header_pr) - if self.latex.enabled { 256. } else { 160. }).clamp(180., 296.);
                                 el.child(self.render_find(find_width, window, cx))
                             })
                             .child(div().debug_selector(|| "btn_find".into()).child(render_animated_icon_button(
@@ -4173,8 +4174,8 @@ impl Render for WorkspaceView {
                 .child(self.drawer_resize_handle(&self.state.theme, cx))
                 .into_any_element();
         }
+        self.sync_latex(window, cx);
         self.refresh_find();
-        self.state.view_mode = ViewMode::Source;
         if self.lightbox.is_open || self.lightbox_sharp.is_some() {
             self.lightbox.update_viewport(window.viewport_size());
             self.schedule_lightbox_sharp(window, cx);
@@ -4259,7 +4260,7 @@ impl Render for WorkspaceView {
         if self.editor_scrollbar_dirty.replace(false) {
             self.cancel_pending_preview_seek();
             self.preview_list.cancel_scrollbar_drag();
-            if self.state.view_mode == ViewMode::Split
+            if !self.latex.enabled && self.state.view_mode == ViewMode::Split
                 && !self.state.doc().is_parse_stale()
                 && !parsed.anchors.is_empty()
             {
@@ -4286,7 +4287,7 @@ impl Render for WorkspaceView {
         }
         self.preview_viewport_size = Some(viewport_size);
         let drag_ratio = self.preview_list.active_drag_ratio();
-        let (visible_range, measured_changed, layout_changed, range_changed) = if self.state.view_mode != ViewMode::Source {
+        let (visible_range, measured_changed, layout_changed, range_changed) = if !self.latex.enabled && self.state.view_mode != ViewMode::Source {
             let measured_changed = self.preview_list.apply_measured(drag_ratio);
             let layout_changed = self.preview_list.ensure_layout(&parsed, max_width, font_size, line_height, rem);
             let (range, range_changed) = self.preview_list.visible_range(32.0);
@@ -4297,7 +4298,7 @@ impl Render for WorkspaceView {
         let any_scrollbar_dragging =
             self.editor_scrollbar_dragging.get() || self.preview_list.is_scrollbar_dragging();
         if !any_scrollbar_dragging {
-            let shared_height = if self.state.view_mode == ViewMode::Split {
+            let shared_height = if !self.latex.enabled && self.state.view_mode == ViewMode::Split {
                 let (_, editor_max, _) = self.editor_scroll_metrics();
                 let editor_vp =
                     f32::from(self.editor_scroll_handle.0.borrow().base_handle.bounds().size.height);
@@ -5131,7 +5132,8 @@ impl Render for WorkspaceView {
                                     let os = cx.platform_info().os;
                                     let search_params = crate::views::drawer::DrawerSearchParams {
                                         search_query: self.state.search_query.clone(),
-                                        has_search_matches: self.state.has_search_matches(),
+                                        has_search_matches: self.state.has_visible_search_matches(self.latex.enabled),
+                                        latex_only: self.latex.enabled,
                                         search_in_progress: self.state.search_in_progress,
                                         search_truncated: self.state.search_truncated,
                                         on_clear_search: Some(on_clear_search),
@@ -5144,6 +5146,10 @@ impl Render for WorkspaceView {
                                         pinned_paths: self.state.preferences.sidebar_pinned_paths.clone(),
                                         on_toggle_pin: Some(on_toggle_pin),
                                         on_new_file: Some(on_new_file),
+                                        on_new_latex: Some(Arc::new({
+                                            let view = cx.entity().downgrade();
+                                            move |dir, _, cx| { let _ = view.update(cx, |this, cx| this.new_latex(dir, cx)); }
+                                        })),
                                         on_new_outline: Some(on_new_outline),
                                         on_new_folder: Some(on_new_folder),
                                         reduce_motion,
@@ -5677,6 +5683,7 @@ impl Render for WorkspaceView {
                                                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                                                                 window.focus(&this.focus_handle, cx);
                                                                 this.search_focused = false;
+                                                                this.preview_focused = false;
                                                                 cx.notify();
                                                             }))
                                                             .child(
@@ -5718,6 +5725,7 @@ impl Render for WorkspaceView {
                                                     )
                                                     .into_any_element()
                                             }
+                                            ViewMode::Preview if self.latex.enabled => self.latex_pane(cx),
                                             ViewMode::Preview => {
                                                 let view_bounds = cx.entity().clone();
                                                 div().size_full().flex()
@@ -5791,6 +5799,7 @@ impl Render for WorkspaceView {
                                                                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _event: &MouseDownEvent, window, cx| {
                                                                     window.focus(&this.focus_handle, cx);
                                                                     this.search_focused = false;
+                                                                    this.preview_focused = false;
                                                                     cx.notify();
                                                                 }))
                                                                 .child(
@@ -5869,7 +5878,7 @@ impl Render for WorkspaceView {
                                                         .flex()
                                                         .flex_col()
                                                         .overflow_hidden()
-                                                        .child({
+                                                        .child(if self.latex.enabled { self.latex_pane(cx) } else {
                                                             let view_bounds = cx.entity().clone();
                                                             div().size_full().flex().child(div()
                                                                 .flex_1().h_full().relative()
@@ -5907,7 +5916,7 @@ impl Render for WorkspaceView {
                                                                     block_motions.clone(),
                                                                 ))
                                                                 .child(self.render_column_resize_handles(cx))
-                                                                .child(self.render_preview_scrollbar()))
+                                                                .child(self.render_preview_scrollbar())).into_any_element()
                                                         }),
                                                 )
                                                 .into_any_element(),
